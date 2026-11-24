@@ -1,0 +1,38 @@
+// Check that a served, pinned browser script is a byte-for-byte build of this checkout:
+//   npm run build -w packages/sdk
+//   node scripts/verify-served.mjs [version]   (default: packages/sdk/package.json's version)
+// Check out the release tag for that version first (git checkout v<version>).
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+
+const pkg = JSON.parse(readFileSync("packages/sdk/package.json", "utf8"));
+const version = process.argv[2] ?? pkg.version;
+if (!/^\d+\.\d+\.\d+$/.test(version)) {
+  console.error(`Not a version: ${version}`);
+  process.exit(2);
+}
+if (version !== pkg.version) {
+  console.error(`This checkout builds ${pkg.version}. Run: git checkout v${version}, then build again.`);
+  process.exit(2);
+}
+const built = JSON.parse(readFileSync("packages/sdk/dist/version.json", "utf8")).version;
+if (built !== version) {
+  console.error(`packages/sdk/dist was built from ${built}. Run: npm run build -w packages/sdk`);
+  process.exit(2);
+}
+const local = readFileSync("packages/sdk/dist/re-detect.js");
+const url = `https://api.reguard.site/_s/sdk/${version}.js`;
+const res = await fetch(url);
+if (!res.ok) {
+  console.error(`${url} answered ${res.status}`);
+  process.exit(2);
+}
+const served = Buffer.from(await res.arrayBuffer());
+const sha = (b) => createHash("sha256").update(b).digest("hex");
+console.log(`local   ${sha(local)}  packages/sdk/dist/re-detect.js`);
+console.log(`served  ${sha(served)}  ${url}`);
+if (!local.equals(served)) {
+  console.error("They differ.");
+  process.exit(1);
+}
+console.log("Identical: the served script is this code.");

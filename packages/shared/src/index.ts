@@ -1,0 +1,103 @@
+/**
+ * Wire contract between the SDK (packages/sdk), the server package (packages/node) and Reguard's
+ * collector and detection model. Probe ids are stable strings; renaming one is a breaking change
+ * for stored datasets, so add new ids instead.
+ */
+
+export const WIRE_VERSION = 1;
+
+/** Timestamped observation recorded by a probe (ms since page time origin). */
+export interface ProbeEvent {
+  /** Probe id, e.g. "a3.gap" or "b.mark_target". */
+  id: string;
+  t: number;
+  data?: Record<string, unknown>;
+}
+
+/** Cumulative, last-write-wins measurements (the SDK resends the full map each beacon). */
+export type Signals = Record<string, unknown>;
+
+export interface InitRequest {
+  v: number;
+  site: string;
+  /** This browser's previous session id (the `_s` cookie), for linking reloads when the cookie can't travel (cross-origin script). */
+  prev?: string;
+  /** SDK version (packages/sdk/package.json). */
+  sdk?: string;
+  /** Verification-run id from the `lab_run` query parameter; the hosted collector ignores it. */
+  labRun?: string;
+  /**
+   * The page's path, masked before it leaves the browser (ids, emails and long tokens replaced);
+   * absent when the site keeps its page addresses to itself (`collect.pages` "hashed" or "off").
+   */
+  path?: string;
+  deviceId: string;
+  /** The site's data choices (SDK 0.6+), so the collector honours them and reviewers see them. */
+  collect?: CollectReport;
+}
+
+export interface InitResponse {
+  sid: string;
+  token: string;
+  /** Canary token used for the first-party source-map tripwire (F1). */
+  canary: string;
+  /** First-party prefix the collector is reachable at on this origin, e.g. "/_s". */
+  prefix: string;
+  config: SdkConfig;
+}
+
+export interface SdkConfig {
+  debuggerTrap: "main" | "worker" | "off";
+  /** Period of the debugger trap; shorter catches briefer debugger attachments. */
+  trapIntervalMs: number;
+  /** Hidden display:none nodes that make DOM snapshots expensive (E tarpit). 0 disables. */
+  tarpitNodes: number;
+  beaconIntervalMs: number;
+  /** Opt-in experimental probes (research), e.g. "ax_mutation", "jit_ratio". */
+  experiments: string[];
+}
+
+export interface BeaconRequest {
+  v: number;
+  sid: string;
+  token: string;
+  seq: number;
+  /** ms since page time origin when the beacon was built. */
+  t: number;
+  signals: Signals;
+  events: ProbeEvent[];
+  final?: boolean;
+}
+
+/**
+ * Positive labels are kept separate: detecting automation does not establish REA usage, and
+ * neither establishes extraction. Everything else (DevTools, QA automation, assistive technology,
+ * curious customers) is negative unless it meets one of these definitions.
+ */
+export type Label = "rea" | "automated_exploration" | "unauthorized_extraction";
+
+/**
+ * Decision outcomes. Uncertainty never becomes an accusation: without a validated alert the
+ * outcome is insufficient_evidence and the session keeps being observed.
+ */
+export type Outcome = "insufficient_evidence" | "review" | "priority_review" | "restrict";
+
+/**
+ * What the page learns after each beacon. Rule internals and evidence stay server-side, where
+ * reviewers see them; `token` is the signed form the site's own server verifies (packages/node).
+ */
+export interface Verdict {
+  sid: string;
+  outcome: Outcome;
+  /** Claims the investigation currently meets, shadow (`candidate`) ones included. */
+  claims?: VerdictClaim[];
+  token?: string;
+}
+
+export * from "./exchange.js";
+export * from "./verdict.js";
+export * from "./keys.js";
+export * from "./tools.js";
+export * from "./collect.js";
+import type { VerdictClaim } from "./verdict.js";
+import type { CollectReport } from "./collect.js";

@@ -1,0 +1,45 @@
+{
+  "name": "@re-detect/node",
+  "version": "0.6.0",
+  "description": "Reguard for your server: app.use(reguard()) serves /_s/*, adds the script tag, verifies verdicts and sends request summaries (hashes and shapes only). Next.js helpers in @re-detect/node/next.",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/types/node/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/types/node/src/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./next": {
+      "types": "./dist/types/node/src/next.d.ts",
+      "import": "./dist/next.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hk8xb/reguard-js.git",
+    "directory": "packages/node"
+  },
+  "homepage": "https://reguard.site/docs/",
+  "bugs": {
+    "url": "https://github.com/hk8xb/reguard-js/issues"
+  },
+  "devDependencies": {
+    "@re-detect/shared": "0.1.0"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "lib": ["ES2022"],
+    "noEmit": false,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "sourceMap": false,
+    "rootDir": "..",
+    "outDir": "dist/types",
+    "paths": { "@re-detect/shared": ["../shared/src/index.ts"] }
+  },
+  "include": ["src/index.ts", "src/next.ts"]
+}

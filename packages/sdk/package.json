@@ -1,0 +1,44 @@
+{
+  "name": "@re-detect/sdk",
+  "version": "0.6.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.mjs",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "description": "Reguard browser SDK: detects reverse-engineering tooling (REA and other agent/automation tools) driving your web pages.",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs"
+    },
+    "./re-detect.js": "./dist/re-detect.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/index.mjs",
+    "dist/index.d.ts",
+    "dist/re-detect.js",
+    "dist/version.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": [
+    "./dist/re-detect.js"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hk8xb/reguard-js.git",
+    "directory": "packages/sdk"
+  },
+  "homepage": "https://reguard.site/docs/",
+  "bugs": {
+    "url": "https://github.com/hk8xb/reguard-js/issues"
+  },
+  "devDependencies": {
+    "@re-detect/shared": "0.1.0"
+  }
+}

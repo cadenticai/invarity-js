@@ -1,0 +1,27 @@
+// Builds the SDK: dist/re-detect.js (script tag, starts itself from data-site), dist/index.mjs
+// (npm/ESM, starts nothing on import), dist/index.d.ts (public types), dist/version.json.
+import { copyFileSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { gzipSync } from "node:zlib";
+import { build } from "esbuild";
+
+const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
+const define = { __RE_DETECT_VERSION__: JSON.stringify(pkg.version) };
+// `debugger` statements are load-bearing (probe A3): never let the bundler drop them.
+const common = { bundle: true, target: "es2020", minify: true, legalComments: "none", define, logLevel: "warning" };
+// Start clean, so stale files from older builds never ship in the npm package.
+rmSync("dist", { recursive: true, force: true });
+mkdirSync("dist", { recursive: true });
+// The script tag build advertises a source map. Reguard's collector serves it with decoy sources
+// only: browsers fetch it only with DevTools open, source-map downloaders always.
+await build({ ...common, entryPoints: ["src/global.ts"], format: "iife", outfile: "dist/re-detect.js", footer: { js: "//# sourceMappingURL=sdk.js.map" } });
+await build({ ...common, entryPoints: ["src/index.ts"], format: "esm", outfile: "dist/index.mjs" });
+copyFileSync("index.d.ts", "dist/index.d.ts");
+writeFileSync("dist/version.json", JSON.stringify({ version: pkg.version }) + "\n");
+
+const BUDGET_GZ = 16 * 1024;
+const js = readFileSync("dist/re-detect.js");
+const gz = gzipSync(js).length;
+if (!js.includes("debugger")) throw new Error("the build dropped the debugger trap");
+if (!js.includes("/_s/chunks/rg-4f2b9c1e.js") || !js.includes("/_s/v1/admin/export")) throw new Error("the build dropped the static decoys");
+if (gz > BUDGET_GZ) throw new Error(`dist/re-detect.js is ${gz} B gzipped, over the ${BUDGET_GZ} B budget`);
+console.log(`re-detect ${pkg.version}: dist/re-detect.js ${statSync("dist/re-detect.js").size} B (${gz} B gzip), dist/index.mjs ${statSync("dist/index.mjs").size} B`);

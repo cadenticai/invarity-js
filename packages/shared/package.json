@@ -1,0 +1,20 @@
+{
+  "name": "@re-detect/shared",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hk8xb/reguard-js.git",
+    "directory": "packages/shared"
+  },
+  "homepage": "https://reguard.site/docs/",
+  "bugs": {
+    "url": "https://github.com/hk8xb/reguard-js/issues"
+  },
+  "type": "module",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}

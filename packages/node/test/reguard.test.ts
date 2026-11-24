@@ -1,0 +1,480 @@
+// reguard(): the one-line middleware (proxy /_s/*, inject the tag, verdicts, blocking, summaries).
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { gzipSync } from "node:zlib";
+import { formatSiteKey, signVerdict, type VerdictPayload } from "@re-detect/shared";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { reguard, type ReguardOptions } from "../src/index.js";
+import defaultExport from "../src/index.js";
+
+const SECRET = "test-secret_abc";
+const KEY = formatSiteKey("shop", 1, SECRET);
+const TAG = '<script async src="/_s/sdk.js" data-site="shop"></script>';
+const payload = (over: Partial<VerdictPayload> = {}): VerdictPayload => ({
+  v: 1,
+  sid: "a".repeat(24),
+  site: "shop",
+  outcome: "insufficient_evidence",
+  claims: [{ rule: "extraction.claim.session_lifted_plus_enumeration", label: "unauthorized_extraction", stage: "candidate" }],
+  exp: Date.now() + 60_000,
+  ...over,
+});
+const flaggedCookie = async (over: Partial<VerdictPayload> = {}) => `_s=${"a".repeat(24)}; _sv=${await signVerdict(SECRET, payload(over))}`;
+
+// A stand-in for api.reguard.site that records what reaches it.
+interface Seen {
+  method: string;
+  url: string;
+  headers: IncomingMessage["headers"];
+  body: string;
+}
+const seen: Seen[] = [];
+let collector: Server;
+let collectorUrl = "";
+beforeAll(async () => {
+  collector = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const body = Buffer.concat(chunks).toString("utf8");
+    seen.push({ method: req.method ?? "", url: req.url ?? "", headers: req.headers, body });
+    if (req.url === "/_s/sdk.js") {
+      res.setHeader("content-type", "text/javascript; charset=utf-8");
+      res.setHeader("cache-control", "public, max-age=300");
+      res.write("/* reguard ");
+      setTimeout(() => res.end("sdk */"), 5); // arrives in two pieces
+      return;
+    }
+    res.statusCode = req.url?.startsWith("/_s/v1/init") ? 200 : 202;
+    res.setHeader("content-type", "application/json");
+    res.setHeader("set-cookie", ["a=1; Path=/", "b=2; Path=/"]);
+    res.end(JSON.stringify({ echoed: body.length }));
+  });
+  await new Promise<void>((r) => collector.listen(0, "127.0.0.1", r));
+  collectorUrl = `http://127.0.0.1:${(collector.address() as AddressInfo).port}`;
+});
+afterAll(() => new Promise<void>((r) => collector.close(() => r())));
+
+let app: Server | undefined;
+const opened: Array<{ close(): Promise<void> }> = [];
+async function closeApp(): Promise<void> {
+  const server = app;
+  app = undefined;
+  if (!server) return;
+  server.closeAllConnections();
+  await new Promise<void>((r) => server.close(() => r()));
+}
+afterEach(async () => {
+  seen.length = 0;
+  await Promise.all(opened.splice(0).map((m) => m.close()));
+  await closeApp();
+});
+
+type Handler = (req: IncomingMessage & { reguard?: unknown; reDetect?: unknown; body?: unknown }, res: ServerResponse) => void;
+/** An Express-like server: reguard() first, then the app's handler (optionally a body parser before it). */
+async function serve(handler: Handler, options: ReguardOptions = {}, before?: (req: IncomingMessage & { body?: unknown }) => Promise<void>): Promise<string> {
+  const mw = reguard({ key: KEY, collector: collectorUrl, ...options });
+  opened.push(mw);
+  app = createServer(async (req, res) => {
+    if (before) await before(req);
+    mw(req, res, () => handler(req, res));
+  });
+  await new Promise<void>((r) => app!.listen(0, "127.0.0.1", r));
+  return `http://127.0.0.1:${(app!.address() as AddressInfo).port}`;
+}
+const html = (body = "<!doctype html><html><head><title>Shop</title></head><body>Hello</body></html>"): Handler => (_req, res) => {
+  res.setHeader("content-type", "text/html; charset=utf-8");
+  res.setHeader("content-length", Buffer.byteLength(body));
+  res.end(body);
+};
+
+describe("exports", () => {
+  it("is the default export and a named export", () => {
+    expect(defaultExport).toBe(reguard);
+    expect(reguard({ key: KEY, forward: false }).site).toBe("shop");
+  });
+});
+
+describe("serving /_s/*", () => {
+  it("streams the script from Reguard", async () => {
+    const base = await serve(() => {
+      throw new Error("the app never sees /_s/*");
+    });
+    const res = await fetch(`${base}/_s/sdk.js`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/javascript");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=300");
+    expect(await res.text()).toBe("/* reguard sdk */");
+    expect(seen[0]).toMatchObject({ method: "GET", url: "/_s/sdk.js" });
+  });
+
+  it("passes POST bodies through, with the visitor's keyed hash (never the address) and only Reguard's own cookie", async () => {
+    const base = await serve(() => {});
+    const body = JSON.stringify({ v: 1, site: "shop", path: "/", deviceId: "d", pad: "x".repeat(70_000) });
+    const res = await fetch(`${base}/_s/v1/init?x=1`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        cookie: `app_session=SECRET; _s=${"b".repeat(24)}; theme=dark`,
+        authorization: "Bearer app-token",
+        "x-forwarded-for": "203.0.113.9",
+        "x-real-ip": "203.0.113.9",
+        "cf-connecting-ip": "203.0.113.9",
+        forwarded: "for=203.0.113.9",
+        referer: "http://shop.example/orders/12345?token=abc",
+        // A visitor can send any header: never one of Reguard's own.
+        "x-reguard-visitor": "spoofed.AAAAAAAAAAAAAAAA",
+        "x-reguard-site": "other.AAAAAAAAAAAAAAAA",
+      },
+      body,
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ echoed: body.length });
+    expect(res.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+    const got = seen.find((s) => s.url === "/_s/v1/init?x=1")!;
+    expect(got.method).toBe("POST");
+    expect(got.body).toBe(body);
+    expect(got.headers["content-type"]).toBe("application/json");
+    expect(got.headers.cookie).toBe(`_s=${"b".repeat(24)}`);
+    expect(got.headers.authorization).toBeUndefined();
+    // The address leaves only as a keyed hash, signed with the site's key; no header that carries it is passed on.
+    const { createHmac } = await import("node:crypto");
+    const mac = (s: string) => createHmac("sha256", SECRET).update(s).digest("base64url").slice(0, 16);
+    const hash = createHmac("sha256", SECRET).update("visitor:203.0.113.9").digest("base64url").slice(0, 22);
+    expect(got.headers["x-reguard-visitor"]).toBe(`${hash}.${mac(`visitor-header:${hash}`)}`);
+    for (const h of ["x-forwarded-for", "x-real-ip", "cf-connecting-ip", "forwarded"]) expect(got.headers[h]).toBeUndefined();
+    expect(JSON.stringify(got.headers)).not.toContain("203.0.113.9");
+    // The page's address never leaves: the Referer is cut to its origin.
+    expect(got.headers.referer).toBe("http://shop.example/");
+    // The site, signed with the site's key (lets Reguard attribute hits on its decoys); never the key itself.
+    expect(got.headers["x-reguard-site"]).toBe(`shop.${mac("prefix:shop")}`);
+    expect(JSON.stringify(got.headers)).not.toContain(SECRET);
+  });
+
+  it("still sends the body when a body parser already read it", async () => {
+    const parse = async (req: IncomingMessage & { body?: unknown }) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      req.body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    };
+    const base = await serve(() => {}, {}, parse);
+    await fetch(`${base}/_s/v1/beacon`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sid: "x", seq: 3 }) });
+    expect(JSON.parse(seen.find((s) => s.url === "/_s/v1/beacon")!.body)).toEqual({ sid: "x", seq: 3 });
+  });
+
+  it("answers 502 when Reguard can't be reached, without touching the app", async () => {
+    const mw = reguard({ key: KEY, collector: "http://127.0.0.1:9", forward: false });
+    opened.push(mw);
+    app = createServer((req, res) => mw(req, res, () => res.end("app")));
+    await new Promise<void>((r) => app!.listen(0, "127.0.0.1", r));
+    const res = await fetch(`http://127.0.0.1:${(app!.address() as AddressInfo).port}/_s/sdk.js`);
+    expect(res.status).toBe(502);
+  });
+});
+
+describe("adding the script tag", () => {
+  it("adds it right after <head>, once, with a correct length", async () => {
+    const base = await serve(html());
+    const text = await (await fetch(base)).text();
+    expect(text).toBe(`<!doctype html><html><head>${TAG}<title>Shop</title></head><body>Hello</body></html>`);
+  });
+
+  it("works when the page streams in pieces, split anywhere, and keeps non-UTF-8 bytes intact", async () => {
+    const base = await serve((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html; charset=iso-8859-1" });
+      res.write("<!doctype html><html><he");
+      res.write(Buffer.from([0x61, 0x64, 0x20, 0x6c, 0x61, 0x6e, 0x67, 0x3d, 0x22, 0x66, 0x72, 0x22, 0x3e])); // ad lang="fr">
+      res.write(Buffer.from([0x3c, 0x74, 0x69, 0x74, 0x6c, 0x65, 0x3e, 0x43, 0x61, 0x66, 0xe9])); // <title>Café (latin-1)
+      setTimeout(() => res.end("</title></head><body>ok</body></html>"), 5);
+    });
+    const bytes = Buffer.from(await (await fetch(base)).arrayBuffer());
+    const expected = Buffer.concat([
+      Buffer.from(`<!doctype html><html><head lang="fr">${TAG}<title>Caf`),
+      Buffer.from([0xe9]),
+      Buffer.from("</title></head><body>ok</body></html>"),
+    ]);
+    expect(bytes.equals(expected)).toBe(true);
+  });
+
+  it("leaves pages that already load the script, non-HTML and compressed responses untouched", async () => {
+    const present = `<!doctype html><html><head><script async src="https://api.reguard.site/_s/sdk.js" data-site="shop"></script></head><body></body></html>`;
+    let base = await serve(html(present));
+    expect(await (await fetch(base)).text()).toBe(present);
+    await closeApp();
+
+    const json = JSON.stringify({ head: "<head>" });
+    base = await serve((_req, res) => {
+      res.setHeader("content-type", "application/json");
+      res.end(json);
+    });
+    expect(await (await fetch(base)).text()).toBe(json);
+    await closeApp();
+
+    const page = "<!doctype html><html><head><title>z</title></head><body></body></html>";
+    const gz = gzipSync(page);
+    base = await serve((_req, res) => {
+      res.setHeader("content-type", "text/html");
+      res.setHeader("content-encoding", "gzip");
+      res.setHeader("content-length", gz.length);
+      res.end(gz);
+    });
+    expect(await (await fetch(base)).text()).toBe(page); // fetch decompresses: unchanged underneath
+  });
+
+  it("can be turned off", async () => {
+    const base = await serve(html(), { inject: false });
+    expect(await (await fetch(base)).text()).not.toContain("/_s/sdk.js");
+  });
+});
+
+describe("verdicts", () => {
+  it("puts the verified verdict on req.reguard (and req.reDetect), null when absent or forged", async () => {
+    const got: unknown[] = [];
+    const base = await serve((req, res) => {
+      got.push(req.reguard, req.reDetect);
+      res.end();
+    });
+    await fetch(base, { headers: { cookie: await flaggedCookie() } });
+    const v = got[0] as { sid: string; flagged(o?: { labels?: string[] }): boolean };
+    expect(v.sid).toBe("a".repeat(24));
+    expect(v.flagged()).toBe(true);
+    expect(v.flagged({ labels: ["rea"] })).toBe(false);
+    expect(got[1]).toBe(got[0]);
+    got.length = 0;
+    await fetch(base, { headers: { cookie: `_s=${"a".repeat(24)}; _sv=v1.forged.sig` } });
+    await fetch(base);
+    expect(got).toEqual([null, null, null, null]);
+  });
+});
+
+describe("blocking", () => {
+  const app404: Handler = (_req, res) => {
+    res.setHeader("content-type", "text/html");
+    res.end("<html><head></head><body>the real page</body></html>");
+  };
+
+  it("answers flagged visitors with 429: JSON for API calls, a short page for documents", async () => {
+    const base = await serve(app404, { block: true });
+    const cookie = await flaggedCookie();
+    const api = await fetch(`${base}/api/answers`, { headers: { cookie, accept: "application/json" } });
+    expect(api.status).toBe(429);
+    expect(api.headers.get("retry-after")).toBe("120");
+    expect((await api.json()) as { error: string }).toHaveProperty("error");
+    const doc = await fetch(base, { headers: { cookie, accept: "text/html,application/xhtml+xml", "sec-fetch-dest": "document" } });
+    expect(doc.status).toBe(429);
+    expect(doc.headers.get("content-type")).toContain("text/html");
+    const text = await doc.text();
+    expect(text).toContain("Please slow down");
+    expect(text).not.toContain("the real page");
+    expect(text).not.toContain("/_s/sdk.js"); // the block page doesn't restart the script
+    // Visitors without a flagged verdict get the real page.
+    expect((await fetch(base)).status).toBe(200);
+  });
+
+  it("never blocks /_s/*, and honours labels and status", async () => {
+    const cookie = await flaggedCookie();
+    let base = await serve(app404, { block: true });
+    expect((await fetch(`${base}/_s/sdk.js`, { headers: { cookie } })).status).toBe(200);
+    await closeApp();
+    base = await serve(app404, { block: { labels: ["rea"] } });
+    expect((await fetch(base, { headers: { cookie } })).status).toBe(200); // the claim is extraction, not REA
+    await closeApp();
+    base = await serve(app404, { block: { labels: ["unauthorized_extraction"], status: 403 } });
+    expect((await fetch(base, { headers: { cookie } })).status).toBe(403);
+  });
+});
+
+describe("request summaries", () => {
+  it("sends hashes and shapes to Reguard with the site key, never values", async () => {
+    const mw = reguard({ key: KEY, collector: collectorUrl, flushIntervalMs: 60_000 });
+    opened.push(mw);
+    app = createServer((req, res) =>
+      mw(req, res, () => {
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ answer: 42 }));
+      }),
+    );
+    await new Promise<void>((r) => app!.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${(app!.address() as AddressInfo).port}`;
+    await fetch(`${base}/api/answers?email=someone%40example.com&page=2`, { headers: { cookie: `_s=${"a".repeat(24)}` } });
+    await new Promise((r) => setTimeout(r, 20)); // the summary is queued on "finish"
+    await mw.flush();
+    const batch = seen.find((s) => s.url === "/_s/v1/server")!;
+    expect(batch.headers.authorization).toBe(`Bearer ${KEY}`);
+    expect(batch.body).not.toContain("someone");
+    const { site, events } = JSON.parse(batch.body) as { site: string; events: Array<{ url: string; sid: string }> };
+    expect(site).toBe("shop");
+    expect(events[0]).toMatchObject({ sid: "a".repeat(24) });
+    expect(events[0]!.url).not.toContain("example.com");
+  });
+});
+
+describe("collect: what Reguard receives", () => {
+  type Event = { sid?: string; visitor?: string; url: string; item?: string; traits?: Record<string, unknown>; exchange?: { endpoint: string; item?: string } };
+  type Batch = { site: string; collect: Record<string, unknown>; events: Event[] };
+  /** A JSON API plus pages, behind reguard() with these options; returns a fetcher and a summary reader. */
+  async function site(collect: ReguardOptions["collect"], extra: ReguardOptions = {}) {
+    const mw = reguard({ key: KEY, collector: collectorUrl, flushIntervalMs: 60_000, collect, ...extra });
+    opened.push(mw);
+    app = createServer((req, res) =>
+      mw(req, res, () => {
+        const path = (req.url ?? "/").split("?")[0]!;
+        if (path.startsWith("/api/")) {
+          res.setHeader("content-type", "application/json");
+          return res.end(JSON.stringify([{ id: 1 }, { id: 2 }]));
+        }
+        if (path === "/.env" || path === "/robots.txt" || path.startsWith("/missing")) res.statusCode = 404;
+        res.setHeader("content-type", "text/html; charset=utf-8");
+        res.end("<!doctype html><html><head><title>Shop</title></head><body>page</body></html>");
+      }),
+    );
+    await new Promise<void>((r) => app!.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${(app!.address() as AddressInfo).port}`;
+    const summaries = async (): Promise<Batch[]> => {
+      await new Promise((r) => setTimeout(r, 20)); // summaries are queued on "finish"
+      await mw.flush();
+      return seen.filter((s) => s.url === "/_s/v1/server").map((s) => JSON.parse(s.body) as Batch);
+    };
+    return { base, summaries };
+  }
+  const SESSION = { cookie: `_s=${"a".repeat(24)}` };
+  const TOOL = { "user-agent": "python-requests/2.32.3" }; // cookieless and watchworthy: summarized with a visitor hash
+
+  it("defaults: masked addresses with a keyed hash, the visitor's keyed hash, an unchanged tag", async () => {
+    const { base, summaries } = await site(undefined);
+    expect(await (await fetch(`${base}/orders/12345`)).text()).toContain(TAG);
+    await fetch(`${base}/api/orders/12345?email=a%40b.c`, { headers: SESSION });
+    await fetch(`${base}/missing/thing`, { headers: TOOL });
+    const [batch] = await summaries();
+    expect(batch!.collect).toEqual({ pages: "masked", addresses: "hashed", behavior: true });
+    const api = batch!.events.find((e) => e.sid)!;
+    expect(api.url).toBe("/api/orders/:n?email=");
+    expect(api.item).toMatch(/^[\w-]{16}$/);
+    expect(api.traits).toBeUndefined();
+    expect(api.exchange!.endpoint).toBe("/api/orders/:n");
+    expect(batch!.events.find((e) => !e.sid)!.visitor).toMatch(/^[\w-]{22}$/);
+  });
+
+  it('pages "hashed": no addresses, only keyed hashes and the kind of request (well-known names kept)', async () => {
+    const { base, summaries } = await site({ pages: "hashed" });
+    expect(await (await fetch(`${base}/orders/12345`)).text()).toContain(' data-pages="hashed"');
+    await fetch(`${base}/api/orders/12345?email=a%40b.c`, { headers: SESSION });
+    await fetch(`${base}/.env`, { headers: TOOL });
+    await fetch(`${base}/robots.txt`, { headers: TOOL });
+    const [batch] = await summaries();
+    expect(JSON.stringify(batch)).not.toMatch(/orders|12345|email=/);
+    const api = batch!.events.find((e) => e.sid && e.traits?.kind === "api")!;
+    expect(api.url).toBe("");
+    expect(api.item).toMatch(/^[\w-]{16}$/);
+    expect(api.exchange!.endpoint).toMatch(/^~[\w-]{16}$/);
+    expect(api.exchange!.item).toMatch(/^[\w-]{16}$/);
+    expect(batch!.events.find((e) => e.traits?.family)!.traits).toEqual({ kind: "static", family: ".env" }); // the collector counts /.env as a file too
+    expect(batch!.events.find((e) => e.traits?.discovery)!.traits).toEqual({ kind: "static", discovery: "/robots.txt" });
+  });
+
+  it('pages "off": no addresses and no hashes of them, only the kind of request', async () => {
+    const { base, summaries } = await site({ pages: "off" });
+    await fetch(`${base}/api/orders/12345`, { headers: SESSION });
+    await fetch(`${base}/orders/777`, { headers: SESSION });
+    const [batch] = await summaries();
+    expect(batch!.collect.pages).toBe("off");
+    for (const e of batch!.events) {
+      expect(e.url).toBe("");
+      expect(e.item).toBeUndefined();
+      expect(e.traits).toBeDefined();
+    }
+    const api = batch!.events.find((e) => e.traits?.kind === "api")!;
+    expect(api.exchange!.endpoint).toBe("");
+    expect(api.exchange!.item).toBeUndefined();
+    expect(batch!.events.find((e) => e.traits?.kind === "document")).toBeDefined();
+  });
+
+  it('addresses "off": nothing about the address in summaries, and only a signed "-" when serving /_s/*', async () => {
+    const { base, summaries } = await site({ addresses: "off" });
+    expect(await (await fetch(base)).text()).toContain(' data-addresses="off"');
+    await fetch(`${base}/api/orders`, { headers: { ...SESSION, "x-forwarded-for": "203.0.113.9" } });
+    // Cookieless requests could only be grouped by address: not sent at all.
+    await fetch(`${base}/missing/thing`, { headers: { ...TOOL, "x-forwarded-for": "203.0.113.9" } });
+    await fetch(`${base}/_s/v1/init`, { method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": "203.0.113.9" }, body: "{}" });
+    const [batch] = await summaries();
+    expect(batch!.collect.addresses).toBe("off");
+    expect(batch!.events.map((e) => e.sid)).toEqual(["a".repeat(24)]);
+    for (const e of batch!.events) expect(e.visitor).toBeUndefined();
+    expect(JSON.stringify(batch)).not.toContain("203.0.113.9");
+    const init = seen.find((s) => s.url === "/_s/v1/init")!;
+    const { createHmac } = await import("node:crypto");
+    expect(init.headers["x-reguard-visitor"]).toBe(`-.${createHmac("sha256", SECRET).update("visitor-header:-").digest("base64url").slice(0, 16)}`);
+    expect(JSON.stringify(init.headers)).not.toContain("203.0.113.9");
+  });
+
+  it("behavior: false and requests: false", async () => {
+    const { base, summaries } = await site({ behavior: false, requests: false });
+    expect(await (await fetch(base)).text()).toContain(' data-behavior="off"');
+    await fetch(`${base}/api/x`, { headers: SESSION });
+    expect(await summaries()).toEqual([]);
+  });
+
+  it("skip: no tag and no summaries on those pages; blocking still reads the verdict there", async () => {
+    const { base, summaries } = await site({ skip: ["/account/*", "/billing"] }, { block: true });
+    const page = await (await fetch(`${base}/shop`)).text();
+    expect(page).toContain('data-skip="/account/*,/billing"');
+    for (const p of ["/account", "/account/settings", "/billing"]) {
+      const text = await (await fetch(`${base}${p}`, { headers: SESSION })).text();
+      expect(text).not.toContain("/_s/sdk.js");
+    }
+    expect(await (await fetch(`${base}/billing/history`)).text()).toContain("/_s/sdk.js"); // "/billing" is exact
+    const cookie = await flaggedCookie();
+    expect((await fetch(`${base}/account/settings`, { headers: { cookie } })).status).toBe(429);
+    const events = (await summaries()).flatMap((b) => b.events);
+    expect(events.map((e) => e.url).sort()).toEqual(["/billing/history", "/shop"]);
+  });
+
+  it("warns once about a value it can't use, and keeps the default", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { base } = await site({ addresses: "never" as never, behavior: "sometimes" as never });
+      expect(await (await fetch(base)).text()).toContain(TAG);
+      const again = reguard({ key: KEY, collector: collectorUrl, forward: false, collect: { addresses: "never" as never } });
+      opened.push(again);
+      const messages = warn.mock.calls.map((c) => String(c[0]));
+      expect(messages.filter((m) => m.includes("collect.addresses"))).toHaveLength(1);
+      expect(messages.filter((m) => m.includes("collect.behavior"))).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
+describe("without a key", () => {
+  it("passes everything through and warns once", async () => {
+    const saved = process.env.REGUARD_KEY;
+    delete process.env.REGUARD_KEY;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const a = reguard();
+      const b = reguard();
+      expect(a.site).toBeUndefined();
+      expect(warn.mock.calls.length).toBeLessThanOrEqual(1);
+      app = createServer((req, res) => a(req, res, () => b(req, res, () => res.end(`app ${req.url}`))));
+      await new Promise<void>((r) => app!.listen(0, "127.0.0.1", r));
+      const base = `http://127.0.0.1:${(app!.address() as AddressInfo).port}`;
+      expect(await (await fetch(`${base}/_s/sdk.js`)).text()).toBe("app /_s/sdk.js");
+      await a.close();
+    } finally {
+      warn.mockRestore();
+      if (saved !== undefined) process.env.REGUARD_KEY = saved;
+    }
+  });
+
+  it("reads REGUARD_KEY from the environment", () => {
+    const saved = process.env.REGUARD_KEY;
+    process.env.REGUARD_KEY = KEY;
+    try {
+      const mw = reguard({ forward: false });
+      opened.push(mw);
+      expect(mw.site).toBe("shop");
+    } finally {
+      if (saved === undefined) delete process.env.REGUARD_KEY;
+      else process.env.REGUARD_KEY = saved;
+    }
+  });
+});
