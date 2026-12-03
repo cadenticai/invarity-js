@@ -1,4 +1,4 @@
-// collect settings (shared by the SDK, @re-detect/node and the Next.js helpers) and path traits.
+// collect settings (shared by the SDK, reguard and the Next.js helpers) and path traits.
 import { describe, expect, it } from "vitest";
 import {
   collectAttributes,

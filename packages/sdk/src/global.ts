@@ -5,7 +5,9 @@ import { prefixFromScript } from "./prefix.js";
 //   <script async src="/_s/sdk.js" data-site="SITE_ID"></script>                          first-party (server, CDN or rewrite routes /_s/*)
 //   <script async src="https://api.reguard.site/_s/sdk.js" data-site="SITE_ID"></script>  any site, nothing to route
 // The SDK talks to Reguard wherever the script came from. Optional: data-prefix (override that),
-// data-sample="0.25" (share of visits that report; the site's settings sample too), data-persistent-id="true".
+// data-sample="0.25" (share of visits that report; the site's settings sample too), data-persistent-id="true",
+// data-fresh="30" (set by reguard with block.require: report at least this often, in seconds,
+// while the page calls the site's own API).
 // What Reguard may receive: data-pages="masked|hashed|off", data-addresses="hashed|off",
 // data-behavior="off", data-skip="/account/*,/billing/*" (the same as `collect` in init()).
 // Without data-site nothing starts; call window.ReDetect.init({ site }) yourself instead.
@@ -34,6 +36,7 @@ if (site) {
       site,
       prefix: prefixFromScript(script?.src, location.href, d.prefix),
       persistentId: d.persistentId === "true",
+      fresh: Number(d.fresh) || undefined,
       onVerdict: (v) => window.dispatchEvent(new CustomEvent("re-detect:verdict", { detail: v })),
       // Attribute strings as written; init() checks them and warns once about anything it can't use.
       collect: { pages: d.pages, addresses: d.addresses, behavior: d.behavior, skip: d.skip } as unknown as ReDetectCollect,

@@ -1,4 +1,4 @@
-// Builds @re-detect/node for publishing: dist/index.js and dist/next.js (ESM, Node 20+), with the
+// Builds reguard for publishing: dist/index.js and dist/next.js (ESM, Node 20+), with the
 // internal @re-detect/shared code bundled in, and dist/types (declarations, self-contained: the
 // shared types ship inside the package instead of pointing at an unpublished one).
 import { execFileSync } from "node:child_process";
@@ -29,4 +29,4 @@ for (const f of readdirSync(typesDir).filter((n) => n.endsWith(".d.ts"))) {
   writeFileSync(p, readFileSync(p, "utf8").replaceAll('"@re-detect/shared"', '"../../shared/src/index.js"'));
 }
 const js = readdirSync("dist").filter((n) => n.endsWith(".js"));
-console.log(`@re-detect/node: dist/${js.join(", dist/")} + dist/types`);
+console.log(`reguard: dist/${js.join(", dist/")} + dist/types`);

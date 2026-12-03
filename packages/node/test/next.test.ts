@@ -1,4 +1,4 @@
-// @re-detect/node/next: rewrites merged in every shape Next allows, edge-safe verdicts, script props.
+// reguard/next: rewrites merged in every shape Next allows, edge-safe verdicts, script props.
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -177,3 +177,23 @@ describe("edge runtime", () => {
     for (const f of files) expect(readFileSync(f, "utf8")).not.toMatch(/from\s+["']node:|require\(["']node:/);
   });
 });
+
+describe("reguardMiddleware: pace and source maps", () => {
+  const req = (path: string, headers: Record<string, string> = {}) => new Request(`https://shop.example${path}`, { headers: { "x-forwarded-for": "203.0.113.7", ...headers } });
+  it("paces pages for clients that don't present as a browser; browsers pass", async () => {
+    const mw = reguardMiddleware({ block: { pace: { documents: { burst: 2, perSecond: 0.001 } } }, key: KEY });
+    expect(await mw(req("/a"))).toBeUndefined();
+    expect(await mw(req("/b"))).toBeUndefined();
+    const paced = (await mw(req("/c")))!;
+    expect(paced.status).toBe(429);
+    expect(paced.headers.get("retry-after")).toBe("2");
+    expect(await mw(req("/d", { "sec-fetch-dest": "document" }))).toBeUndefined();
+    expect(await mw(req("/e", { "x-forwarded-for": "198.51.100.1" }))).toBeUndefined(); // another address
+  });
+  it("denies source maps with block, serves them without", async () => {
+    expect((await reguardMiddleware({ block: true, key: KEY })(req("/_next/static/chunks/app.js.map")))?.status).toBe(404);
+    expect(await reguardMiddleware({ key: KEY })(req("/_next/static/chunks/app.js.map"))).toBeUndefined();
+    expect(await reguardMiddleware({ block: true, key: KEY, sourceMaps: "allow" })(req("/x.js.map"))).toBeUndefined();
+  });
+});
+

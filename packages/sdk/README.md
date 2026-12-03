@@ -8,7 +8,7 @@ Most sites don't install this package. Pick one:
 
 ```js
 // Node server: serves /_s/* and adds the tag for you
-import reguard from "@re-detect/node";
+import reguard from "reguard";
 app.use(reguard());
 ```
 

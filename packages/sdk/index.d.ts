@@ -2,7 +2,7 @@
 // fails the typecheck if the two drift apart.
 
 export type Label = "rea" | "automated_exploration" | "unauthorized_extraction";
-export type Outcome = "insufficient_evidence" | "review" | "priority_review" | "restrict";
+export type Outcome = "insufficient_evidence" | "review" | "restrict";
 export type Stage = "candidate" | "alert" | "enforce";
 
 export interface VerdictClaim {
@@ -31,6 +31,8 @@ export interface ReDetectOptions {
   persistentId?: boolean;
   /** What Reguard may receive from this page. Every setting has a default. */
   collect?: ReDetectCollect;
+  /** Seconds a verdict may age while the page calls the site's own API (set by reguard with `block.require`). */
+  fresh?: number;
 }
 
 export interface ReDetectCollect {

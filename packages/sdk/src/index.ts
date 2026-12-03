@@ -23,7 +23,7 @@ import {
 import { startAxMutationProbe } from "./probes/experimental.js";
 import { isCrossOrigin } from "./prefix.js";
 import { Recorder } from "./recorder.js";
-import { idle, initPristineRealm, randomId, safe } from "./util.js";
+import { hooks, idle, initPristineRealm, randomId, safe } from "./util.js";
 
 export interface ReDetectOptions {
   /** The site's public id (from your Reguard dashboard). */
@@ -35,13 +35,20 @@ export interface ReDetectOptions {
   prefix?: string;
   /**
    * Called when the verdict for this visit changes. Page-side reactions (hiding a feature, not
-   * loading a chunk) are a convenience: enforce on the server, with @re-detect/node.
+   * loading a chunk) are a convenience: enforce on the server, with reguard.
    */
   onVerdict?: (verdict: Verdict) => void;
   /** Keep a random device id in localStorage across visits (default false: one per page load). */
   persistentId?: boolean;
   /** What Reguard may receive from this page (see the integration guide, "Choosing what Reguard receives"). */
   collect?: ReDetectCollect;
+  /**
+   * Seconds a verdict may age while this page is calling the site's own API (set by
+   * reguard as `data-fresh` when `block.require` is on). The SDK then reports at least this
+   * often while the page makes same-origin calls, so the site's server keeps seeing a live page.
+   * Default: none, the SDK reports only when it has something to say.
+   */
+  fresh?: number;
 }
 
 export interface ReDetectCollect {
@@ -99,11 +106,34 @@ function warn(message: string): void {
   }
 }
 
+// After the collector refuses a start for being over the plan's monthly limit, this browser skips
+// starts for a while: pages loaded past the limit then cost nothing at all.
+const PAUSE_KEY = "_s_pause";
+const OVER_LIMIT_PAUSE_MS = 60 * 60_000;
+
+function paused(site: string): boolean {
+  try {
+    const until = Number(localStorage.getItem(`${PAUSE_KEY}:${site}`) ?? 0);
+    return until > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function pause(site: string, ms: number): void {
+  try {
+    localStorage.setItem(`${PAUSE_KEY}:${site}`, String(Date.now() + ms));
+  } catch {
+    /* no storage: the next page asks again */
+  }
+}
+
 async function start(opts: ReDetectOptions): Promise<void> {
   const collect = resolveCollect(opts.collect, warn);
   const skipped = skipMatcher(collect.skip);
   // A page the site keeps out of Reguard: nothing starts, nothing is sent.
   if (skipped(location.pathname)) return;
+  if (paused(opts.site)) return;
   const prefix = (opts.prefix ?? "/_s").replace(/\/+$/, "");
   const cross = isCrossOrigin(prefix, location.origin);
   const rec = new Recorder();
@@ -139,6 +169,8 @@ async function start(opts: ReDetectOptions): Promise<void> {
   let session: InitResponse;
   try {
     const res = await nativeFetch(`${prefix}/v1/init`, jsonPost(initReq, cross));
+    // 429: the site's plan is over its monthly limit (pause this browser for an hour).
+    if (res.status === 429) safe(() => pause(opts.site, OVER_LIMIT_PAUSE_MS));
     // 204: sampled out; 403: site switched off or unknown. Either way: nothing further, no cookie.
     if (!res.ok || res.status === 204) return;
     session = (await res.json()) as InitResponse;
@@ -158,22 +190,30 @@ async function start(opts: ReDetectOptions): Promise<void> {
   if (config.experiments.includes("jit_ratio")) idle(() => startJitRatioMonitor(rec));
   if (config.experiments.includes("ax_mutation")) idle(() => startAxMutationProbe(rec));
   idle(() => startWorkerLatencyProbe(rec));
-  safe(() => loadCanary(cross ? prefix : session.prefix || prefix, session.canary));
+  // Once per tab: tools that read source maps (REA's fetcher, DevTools) find it on the tab's first
+  // page, and later pages still name the script's own (static) map. Saves a request on every page after.
+  if (firstCanaryInTab()) safe(() => loadCanary(cross ? prefix : session.prefix || prefix, session.canary));
 
   let seq = 0;
   let trapStarted = false;
   let stopped = false;
+  let lastSentAt = -Infinity;
   let lastOutcome: Verdict["outcome"] = "insufficient_evidence";
   rec.setLazy("sdk.hidden", () => document.hidden);
-  // Heartbeat every interval (even when nothing changed): the collector treats a visible session
-  // that falls silent without a pagehide as frozen, e.g. paused in a debugger nobody resumes.
+  // Quiet mode (the collector sends `news` and the debugger trap is off): report only when something
+  // a rule reads turns up, or when the site's server needs a live page (`fresh`). A clean page costs
+  // its start and nothing more. With the trap on, the heartbeat stays: the collector treats a visible
+  // session that falls silent without a pagehide as frozen, e.g. paused in a debugger nobody resumes.
+  const quiet = Array.isArray(config.news) && config.debuggerTrap === "off";
+  const freshMs = opts.fresh && opts.fresh > 0 ? opts.fresh * 1000 : 0;
   const send = async (final = false) => {
     if (stopped) return;
     // A single-page app moved into a page the site keeps out of Reguard: stop for good, sending
     // nothing more (what was recorded since the last report is dropped with it).
     if (skipped(location.pathname)) {
       stopped = true;
-      rec.onEvent = undefined;
+      rec.onEvent = rec.onNews = undefined;
+      hooks.apiCall = undefined;
       rec.snapshot();
       return;
     }
@@ -188,12 +228,18 @@ async function start(opts: ReDetectOptions): Promise<void> {
       events,
       final,
     };
+    lastSentAt = performance.now();
     if (final) {
       navigator.sendBeacon?.(`${prefix}/v1/beacon`, new Blob([JSON.stringify(body)], { type: cross ? TEXT : "application/json" }));
       return;
     }
     try {
       const res = await nativeFetch(`${prefix}/v1/beacon`, jsonPost(body, cross));
+      // The collector no longer knows this session (or this origin): nothing more it would accept.
+      if (res.status === 403) {
+        stopped = true;
+        return;
+      }
       const verdict = (await res.json()) as Verdict;
       // The signed verdict, for the site's own server to read (packages/node). First-party, short-lived.
       if (verdict.token) safe(() => setCookie("_sv", verdict.token!, 600));
@@ -208,9 +254,41 @@ async function start(opts: ReDetectOptions): Promise<void> {
         safe(() => opts.onVerdict?.(verdict));
       }
     } catch {
-      /* the next beacon resends the cumulative signals */
+      /* the next report resends the cumulative signals */
     }
   };
+  let flushTimer: ReturnType<typeof setTimeout> | undefined;
+  const flushIn = (ms: number) => {
+    if (flushTimer !== undefined || stopped) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = undefined;
+      void send();
+    }, ms);
+  };
+  if (quiet) {
+    // News goes out promptly (tools often kill the browser right after their last evaluation), at
+    // most one report every 2 s however much happens: never more than the old heartbeat.
+    const NEWS_GAP_MS = 2000;
+    rec.watch(config.news!);
+    rec.onNews = () => flushIn(Math.max(60, lastSentAt + NEWS_GAP_MS - performance.now()));
+    if (freshMs) {
+      // The page is using the site's API: keep its verdict fresh for the site's server. Sent at
+      // once from inside the page's own call (no timer, which a background tab would throttle),
+      // and only one refresh at a time.
+      let refreshing = false;
+      hooks.apiCall = () => {
+        if (refreshing || stopped || performance.now() - lastSentAt <= freshMs) return;
+        refreshing = true;
+        void send().finally(() => (refreshing = false));
+      };
+    }
+    if (rec.news || freshMs) flushIn(300);
+    // The last report only if something a rule reads is still unsent.
+    addEventListener("pagehide", () => {
+      if (rec.news) void send(true);
+    });
+    return;
+  }
   const loop = () => {
     if (stopped) return;
     void send();
@@ -219,13 +297,9 @@ async function start(opts: ReDetectOptions): Promise<void> {
   setTimeout(loop, 300);
   // High-value observations go out promptly: tools often kill the browser right after their last
   // evaluation, before the next periodic beacon.
-  let flushTimer: ReturnType<typeof setTimeout> | undefined;
   rec.onEvent = () => {
-    if (flushTimer !== undefined || seq === 0) return;
-    flushTimer = setTimeout(() => {
-      flushTimer = undefined;
-      void send();
-    }, 60);
+    if (seq === 0) return;
+    flushIn(60);
   };
   addEventListener("pagehide", () => void send(true));
 }
@@ -276,6 +350,16 @@ function persistentDeviceId(): string {
     return id;
   } catch {
     return "nostorage";
+  }
+}
+
+function firstCanaryInTab(): boolean {
+  try {
+    if (sessionStorage.getItem("_s_canary")) return false;
+    sessionStorage.setItem("_s_canary", "1");
+    return true;
+  } catch {
+    return true; // no storage: every page loads it, as before
   }
 }
 

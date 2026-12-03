@@ -55,6 +55,12 @@ export interface SdkConfig {
   beaconIntervalMs: number;
   /** Opt-in experimental probes (research), e.g. "ax_mutation", "jit_ratio". */
   experiments: string[];
+  /**
+   * Quiet mode (SDK 0.7+): the browser signal and event ids some rule reads. With the debugger trap
+   * off, the SDK reports only when one of these turns up (plus refreshes a site's server asks for)
+   * instead of every `beaconIntervalMs`. Absent: the SDK keeps the periodic heartbeat.
+   */
+  news?: string[];
 }
 
 export interface BeaconRequest {
@@ -80,7 +86,7 @@ export type Label = "rea" | "automated_exploration" | "unauthorized_extraction";
  * Decision outcomes. Uncertainty never becomes an accusation: without a validated alert the
  * outcome is insufficient_evidence and the session keeps being observed.
  */
-export type Outcome = "insufficient_evidence" | "review" | "priority_review" | "restrict";
+export type Outcome = "insufficient_evidence" | "review" | "restrict";
 
 /**
  * What the page learns after each beacon. Rule internals and evidence stay server-side, where
@@ -99,5 +105,6 @@ export * from "./verdict.js";
 export * from "./keys.js";
 export * from "./tools.js";
 export * from "./collect.js";
+export * from "./allowance.js";
 import type { VerdictClaim } from "./verdict.js";
 import type { CollectReport } from "./collect.js";

@@ -1,8 +1,18 @@
 {
-  "name": "@re-detect/node",
-  "version": "0.6.0",
-  "description": "Reguard for your server: app.use(reguard()) serves /_s/*, adds the script tag, verifies verdicts and sends request summaries (hashes and shapes only). Next.js helpers in @re-detect/node/next.",
-  "private": true,
+  "name": "reguard",
+  "version": "0.7.1",
+  "description": "Reguard for your server: app.use(reguard()) serves /_s/*, adds the script tag, verifies verdicts and sends request summaries (hashes and shapes only). Next.js helpers in reguard/next.",
+  "keywords": [
+    "reguard",
+    "reverse-engineering",
+    "scraping",
+    "bot-detection",
+    "ai-agents",
+    "security",
+    "middleware",
+    "express",
+    "nextjs"
+  ],
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/types/node/src/index.d.ts",
@@ -32,14 +42,17 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/hk8xb/reguard-js.git",
+    "url": "git+https://github.com/cadenticai/reguard-js.git",
     "directory": "packages/node"
   },
   "homepage": "https://reguard.site/docs/",
   "bugs": {
-    "url": "https://github.com/hk8xb/reguard-js/issues"
+    "url": "https://github.com/cadenticai/reguard-js/issues"
   },
   "devDependencies": {
     "@re-detect/shared": "0.1.0"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

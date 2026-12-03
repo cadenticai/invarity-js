@@ -1,5 +1,11 @@
 /** Helpers that must not depend on page-patched globals. */
 
+/** Cross-module callbacks: the transport listens, the probes call. */
+export const hooks: {
+  /** The page's own code made a same-origin API call (fetch or XHR). */
+  apiCall?: () => void;
+} = {};
+
 let pristineToString: (this: unknown) => string = Function.prototype.toString;
 let pristineGlobalKeys: Set<string> | undefined;
 

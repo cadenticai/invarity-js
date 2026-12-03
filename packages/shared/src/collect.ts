@@ -1,5 +1,5 @@
 /**
- * What a site lets Reguard receive: `collect` in @re-detect/node, in the SDK's `init()` and in the
+ * What a site lets Reguard receive: `collect` in reguard, in the SDK's `init()` and in the
  * script tag's data-* attributes. Every setting has a default; a value that isn't understood falls
  * back to its default with one warning, and nothing here ever throws into the host app.
  */
@@ -17,7 +17,7 @@ export interface CollectOptions {
   addresses?: AddressesMode;
   /** Click, key, scroll and pointer timings from the browser. Default true. */
   behavior?: boolean;
-  /** Request summaries from your server (@re-detect/node only). Default true. */
+  /** Request summaries from your server (reguard only). Default true. */
   requests?: boolean;
   /** Pages Reguard never runs on or reports. `*` matches anything; "/account/*" also covers "/account". */
   skip?: string[];

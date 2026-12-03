@@ -3,8 +3,9 @@
  * Selenium), by AI browser agents (browser-use, Skyvern, Stagehand) and by REA's own scenario
  * scripts.
  */
+import { callOrigin, sameOriginTarget } from "../provenance.js";
 import type { Recorder } from "../recorder.js";
-import { every, fnSource, isNative, referenceGlobalKeys, safe } from "../util.js";
+import { every, fnSource, hooks, isNative, referenceGlobalKeys, safe } from "../util.js";
 
 export function startFrameworkProbes(rec: Recorder): void {
   safe(() => watchPlaywrightTargetEvents(rec));
@@ -164,47 +165,62 @@ function trackUserActivation(rec: Recorder): void {
 
 // Main-world evaluations by automation frameworks leave recognizable frames. We sample the
 // stack inside a few APIs that REA's scenario captures call (storage, history, navigation
-// timing, fetch) and that agents' evaluate scripts use to read pages (querySelectorAll, innerText,
-// document.title: chrome-devtools-mcp's evaluate_script, Puppeteer's page.evaluate). Proxies keep
-// the wrapped functions native-looking for page code. Each API has its own budget, so a page that
-// calls querySelectorAll in a loop cannot starve the others.
+// timing) and that agents' evaluate scripts use to read pages (querySelectorAll, innerText,
+// document.title: chrome-devtools-mcp's evaluate_script, Puppeteer's page.evaluate), and inside the
+// page's same-origin API calls (fetch, XHR). Proxies keep the wrapped functions native-looking for
+// page code. Each API has its own budget, so a page that calls querySelectorAll in a loop cannot
+// starve the others.
+//
+// Two readings of each sampled stack:
+// - provenance (generic, provenance.ts): the call chain started outside any script the page loaded
+//   (no URL: CDP evaluate from any tool, the DevTools console) → `b.injected_call`;
+// - the framework's own frame names, as a hint of which tool it was → `b.eval_stack`.
 // Only names that appear in the frameworks' own evaluation frames: a bare "playwright" would also
 // match any page script served from a URL that contains the word.
 const EVAL_FRAME_RE = /UtilityScript|eval at evaluate|__playwright_evaluation_script__|__puppeteer_evaluation_script__|pptr:/;
-// The outermost frame of code a CDP client (or a person in the DevTools console) evaluated:
-// Runtime.evaluate gives it no URL. Model evidence only: the console produces it too.
-const ANON_FRAME_RE = /^\s*at (?:[^\s(]+ \()?<anonymous>:\d+:\d+\)?$/;
+const BUDGET_PER_SECOND = 10;
+
+function sampledStack(): string {
+  const limit = Error.stackTraceLimit;
+  try {
+    // Deep enough to reach the chain's real start through framework and library frames.
+    Error.stackTraceLimit = 100;
+    return new Error().stack ?? "";
+  } catch {
+    return "";
+  } finally {
+    Error.stackTraceLimit = limit;
+  }
+}
 
 function hookEvaluateStacks(rec: Recorder): void {
   const budgets: Record<string, number> = {};
   every(1_000, () => {
-    for (const k in budgets) budgets[k] = 10;
+    for (const k in budgets) budgets[k] = BUDGET_PER_SECOND;
   });
-  let anonymous = 0;
-  const inspect = (api: string) => {
-    if ((budgets[api] ??= 10) <= 0) return;
+  const inspect = (api: string, kind: "read" | "api") => {
+    if ((budgets[api] ??= BUDGET_PER_SECOND) <= 0) return;
     budgets[api]--;
-    const stack = new Error().stack ?? "";
-    if (EVAL_FRAME_RE.test(stack)) {
+    const stack = sampledStack();
+    const fw = EVAL_FRAME_RE.exec(stack);
+    if (fw) {
       const frame = stack.split("\n").find((l) => EVAL_FRAME_RE.test(l)) ?? "";
       rec.event("b.eval_stack", { api, frame: frame.trim().slice(0, 160) });
-      return;
     }
-    if (anonymous < 5) {
-      const lines = stack.split("\n");
-      const outer = lines[lines.length - 1] ?? "";
-      if (lines.length > 2 && ANON_FRAME_RE.test(outer) && !/eval at/.test(stack)) {
-        anonymous++;
-        rec.event("b.eval_anonymous", { api });
-      }
-    }
+    const origin = callOrigin(stack);
+    if (origin === "injected") rec.event("b.injected_call", { api, kind });
+    else if (origin === "extension") rec.event("b.extension_call", { api, kind });
   };
-  const wrap = <T extends object>(owner: T, key: keyof T & string, api: string) => {
+  const wrap = <T extends object>(owner: T, key: keyof T & string, before: (args: unknown[], self: unknown) => void) => {
     const original = owner[key] as unknown;
     if (typeof original !== "function") return;
     owner[key] = new Proxy(original, {
       apply(target, thisArg, args) {
-        inspect(api);
+        try {
+          before(args, thisArg);
+        } catch {
+          /* observation never breaks the call */
+        }
         return Reflect.apply(target as (...a: unknown[]) => unknown, thisArg, args);
       },
     }) as T[keyof T & string];
@@ -217,17 +233,31 @@ function hookEvaluateStacks(rec: Recorder): void {
       ...desc,
       get: new Proxy(get, {
         apply(target, thisArg, args) {
-          inspect(api);
+          inspect(api, "read");
           return Reflect.apply(target, thisArg, args);
         },
       }),
     });
   };
-  wrap(Storage.prototype, "getItem", "Storage.getItem");
-  wrap(Performance.prototype, "getEntriesByType", "Performance.getEntriesByType");
-  wrap(window, "fetch", "fetch");
-  wrap(Document.prototype, "querySelectorAll", "Document.querySelectorAll");
-  wrap(Element.prototype, "querySelectorAll", "Element.querySelectorAll");
+  const read = (api: string) => () => inspect(api, "read");
+  // The site's own API: same-origin calls only (third-party calls say nothing about this site).
+  const apiCall = (api: string, target: unknown) => {
+    if (!sameOriginTarget(target, location.href)) return;
+    hooks.apiCall?.();
+    inspect(api, "api");
+  };
+  wrap(Storage.prototype, "getItem", read("Storage.getItem"));
+  wrap(Performance.prototype, "getEntriesByType", read("Performance.getEntriesByType"));
+  wrap(window, "fetch", (args) => apiCall("fetch", args[0]));
+  const xhrTargets = new WeakMap<object, unknown>();
+  wrap(XMLHttpRequest.prototype, "open", (args, self) => {
+    if (self && typeof self === "object") xhrTargets.set(self, args[1]);
+  });
+  wrap(XMLHttpRequest.prototype, "send", (_args, self) => {
+    if (self && typeof self === "object") apiCall("XMLHttpRequest.send", xhrTargets.get(self));
+  });
+  wrap(Document.prototype, "querySelectorAll", read("Document.querySelectorAll"));
+  wrap(Element.prototype, "querySelectorAll", read("Element.querySelectorAll"));
   wrapGetter(History.prototype, "length", "History.length");
   wrapGetter(HTMLElement.prototype, "innerText", "HTMLElement.innerText");
   wrapGetter(Document.prototype, "title", "Document.title");

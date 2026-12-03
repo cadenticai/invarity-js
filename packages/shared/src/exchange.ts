@@ -1,6 +1,6 @@
 /**
  * What the server side may learn about one request/response without keeping its values. Shared by
- * the collector (when it proxies a site) and by @re-detect/node (inside a site's own server), so
+ * the collector (when it proxies a site) and by reguard (inside a site's own server), so
  * raw parameter and body values never leave the process that saw them: each value is reduced to a
  * keyed hash (to count distinct values), a coarse shape, and a few probe flags.
  *

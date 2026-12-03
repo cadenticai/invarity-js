@@ -14,7 +14,7 @@ like.
 
 ## What to report
 
-- Anything in the browser script or the server package that could leak a visitor's data, a site's
+- Anything in the browser script or the middleware that could leak a visitor's data, a site's
   key or a request value, or let someone forge or replay a verdict.
 - Anything that could break or slow a host page or server.
 - Ways to slip past Reguard's detection. These help attackers most when published, so please send

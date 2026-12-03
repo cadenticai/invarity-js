@@ -5,24 +5,24 @@ agents, crawlers, scanners, site copiers, source-map downloaders) and tells your
 slow them down. Normal visitors see nothing.
 
 This repository is the code that runs on your users' devices and inside your servers: the browser
-SDK and the server package. It is MIT licensed.
+SDK and the middleware for your server. It is MIT licensed.
 
 ## Packages
 
 | Package | What it is |
 |---|---|
-| [`@re-detect/node`](packages/node) | The server package. `app.use(reguard())` serves Reguard's script from your own domain, adds the tag to your pages, verifies each visitor's signed verdict (`req.reguard`), can block flagged visitors, and sends Reguard request summaries: keyed hashes and shapes, never values. Next.js helpers in `@re-detect/node/next`. |
-| [`@re-detect/sdk`](packages/sdk) | The browser SDK. It records how a page is being driven (automation and inspection traces, timings, event counts), never what anyone types, and reports to Reguard. Most sites never install it: the server package or a script tag loads it. |
+| [`reguard`](packages/node) | Middleware for your server (Node.js; Next.js helpers in `reguard/next`). `app.use(reguard())` serves Reguard's script from your own domain, adds the tag to your pages, verifies each visitor's signed verdict (`req.reguard`), can block flagged visitors, and sends Reguard request summaries: keyed hashes and shapes, never values. |
+| [Browser SDK](packages/sdk) | The browser SDK. It records how a page is being driven (automation and inspection traces, timings, event counts), never what anyone types, and reports to Reguard. Most sites never install it: the middleware or a script tag loads it. |
 | [`packages/shared`](packages/shared) | Code both use: the wire format, the data-collection choices, request descriptions and signed verdicts. Bundled into the other two, not published on its own. |
 
 ## Install
 
 ```bash
-npm install @re-detect/node
+npm install reguard
 ```
 
 ```js
-import reguard from "@re-detect/node";
+import reguard from "reguard";
 
 app.use(reguard()); // reads REGUARD_KEY from the environment
 ```
@@ -42,7 +42,7 @@ choosing what Reguard receives) is at https://reguard.site/docs/.
 exactly what the browser script records, what your server sends to Reguard (and what it never
 sends), and build both yourself.
 
-**Hosted, at reguard.site:** the collector, the detection rules and the model. They decide which
+**Hosted, at reguard.site:** the collector and the detection rules. They decide which
 combinations of signals add up to a reverse-engineering attempt, and they change without a
 release. Code that reads this repository learns what is measured, not how Reguard decides.
 
@@ -70,17 +70,17 @@ tool versions in `package-lock.json`. The build is byte-for-byte reproducible, s
 that the file your visitors load is this code. From a clone of this repository:
 
 ```bash
-git checkout v0.6.0             # the release you serve
+git checkout v0.7.1             # the latest release (browser script 0.7.0)
 npm ci
 npm run build -w packages/sdk
-npm run verify:served -- 0.6.0  # fetches the served file and compares SHA-256
+npm run verify:served -- 0.7.0  # fetches the served file and compares SHA-256
 ```
 
 Or by hand:
 
 ```bash
 shasum -a 256 packages/sdk/dist/re-detect.js
-curl -s https://api.reguard.site/_s/sdk/0.6.0.js | shasum -a 256
+curl -s https://api.reguard.site/_s/sdk/0.7.0.js | shasum -a 256
 ```
 
 The two hashes are the same. `/_s/sdk.js`, on api.reguard.site or on your own domain through

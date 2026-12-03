@@ -1,7 +1,7 @@
 /**
- * @re-detect/node: Reguard for a site's own server (Node 20+).
+ * reguard: Reguard for a site's own server (Node 20+).
  *
- *   import reguard from "@re-detect/node";
+ *   import reguard from "reguard";
  *   app.use(reguard());              // reads REGUARD_KEY; that is the whole setup
  *
  * reguard() does four things:
@@ -26,6 +26,8 @@ import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from "node:
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import {
+  Allowance,
+  BENIGN_TOOL_FAMILIES,
   type CollectOptions,
   type CollectSettings,
   collectAttributes,
@@ -40,9 +42,12 @@ import {
   type PathTraits,
   pathTraits,
   privateUrl,
+  requestKind,
   resolveCollect,
   SESSION_COOKIE,
   skipMatcher,
+  toolOf,
+  type VerdictClaim,
   watchworthy,
 } from "@re-detect/shared";
 import {
@@ -53,14 +58,19 @@ import {
   blockConfig,
   collectorBase,
   envValue,
+  freshSeconds,
   isReguardPath,
+  PACE_JSON,
+  PACE_RETRY_AFTER,
+  pushedVerdict,
   readVerdictFrom,
   type Verdict,
+  verdictAgeMs,
   wantsPage,
 } from "./core.js";
 
 export type { AddressesMode, CollectOptions, Label, PagesMode, Stage, VerdictClaim } from "@re-detect/shared";
-export type { BlockOption, Verdict } from "./core.js";
+export type { BlockOption, PaceConfig, PaceRate, Verdict } from "./core.js";
 export { formatSiteKey, parseSiteKey, type ParsedSiteKey } from "@re-detect/shared";
 
 declare global {
@@ -93,6 +103,12 @@ export interface ReguardOptions {
   block?: BlockOption;
   /** Send request summaries to Reguard. Default true. (`collect.requests: false` does the same.) */
   forward?: boolean;
+  /**
+   * Source maps (`*.map`): "deny" answers 404 and drops SourceMap headers, so your original source
+   * never leaves your server; requests for them are still reported. Default "deny" when `block` is
+   * set, else "allow". Keep maps for your error tracker by uploading them to it privately.
+   */
+  sourceMaps?: "deny" | "allow";
   /** Paths never summarized (e.g. health checks). */
   ignore?: (path: string) => boolean;
   /**
@@ -232,12 +248,46 @@ function siteTagOf(site: string, secret: string): string {
 
 const escapeAttr = (v: string) => v.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-/** The tag reguard() adds to your pages: the site, and any data choices that differ from the defaults. */
-function scriptTag(site: string, collect: CollectSettings): string {
-  const attrs = Object.entries(collectAttributes(collect))
+/**
+ * The tag reguard() adds to your pages: the site, any data choices that differ from the defaults,
+ * and with `block.require` how often (seconds) the page must refresh its verdict while it calls your API.
+ */
+function scriptTag(site: string, collect: CollectSettings, fresh?: number): string {
+  const attrs = Object.entries({ ...collectAttributes(collect), ...(fresh ? { "data-fresh": String(fresh) } : {}) })
     .map(([k, v]) => ` ${k}="${escapeAttr(v)}"`)
     .join("");
   return `<script async src="${PREFIX}/sdk.js" data-site="${site.replace(/[^\w.-]/g, "")}"${attrs}></script>`;
+}
+
+type PaceKind = "document" | "api" | "notfound";
+/** Requests reguard() slowed down, so their summary says so (and goes out at once). */
+const PACED = new WeakMap<IncomingMessage, PaceKind>();
+
+function paceResponse(req: IncomingMessage, res: ServerResponse): void {
+  res.statusCode = 429;
+  res.setHeader("retry-after", PACE_RETRY_AFTER);
+  res.setHeader("cache-control", "no-store");
+  if (wantsPage((n) => header(req.headers, n))) {
+    res.setHeader("content-type", "text/plain; charset=utf-8");
+    res.end("Too many requests. Slow down and try again in a moment.");
+  } else {
+    res.setHeader("content-type", "application/json");
+    res.end(PACE_JSON);
+  }
+}
+
+/** Drop SourceMap / X-SourceMap from whatever the app sets on this response. */
+function stripSourceMapHeaders(res: ServerResponse): void {
+  const isMapHeader = (name: unknown) => typeof name === "string" && /^(?:x-)?sourcemap$/i.test(name);
+  const setHeader = res.setHeader.bind(res);
+  res.setHeader = ((name: string, value: number | string | readonly string[]) => (isMapHeader(name) ? res : setHeader(name, value))) as typeof res.setHeader;
+  const writeHead = res.writeHead.bind(res) as (...a: unknown[]) => ServerResponse;
+  (res as unknown as { writeHead: (...a: unknown[]) => ServerResponse }).writeHead = (...a: unknown[]) => {
+    const h = a.find((x, i) => i > 0 && x && typeof x === "object" && !Array.isArray(x)) as Record<string, unknown> | undefined;
+    if (h) for (const k of Object.keys(h)) if (isMapHeader(k)) delete h[k];
+    for (const k of res.getHeaderNames()) if (isMapHeader(k)) res.removeHeader(k);
+    return writeHead(...a);
+  };
 }
 
 /** An exchange description for a site that keeps its addresses to itself: the endpoint as a keyed hash, or gone. */
@@ -288,7 +338,51 @@ export function reguard(options: ReguardOptions = {}): ReguardMiddleware {
     flushIntervalMs: options.flushIntervalMs,
   });
   const blockCfg = blockConfig(options.block);
-  const tag = Buffer.from(scriptTag(site, collect));
+  const tag = Buffer.from(scriptTag(site, collect, freshSeconds(blockCfg)));
+  const required = blockCfg?.require ? skipMatcher(blockCfg.require) : undefined;
+  const denyMaps = (options.sourceMaps ?? (blockCfg ? "deny" : "allow")) === "deny";
+  // A verified verdict that aged past requireMaxAgeMs gets one short refresh grace (per verdict).
+  const refresh = new Map<string, { until: number; left: number }>();
+  // Pace (blockConfig): token buckets per address for clients that don't present as a browser, and
+  // per page session for `require` API calls; an address that runs out of not-found answers cools down.
+  const pace = blockCfg?.pace ?? null;
+  const rate = (r: { burst: number; perSecond: number }) => new Allowance(r.burst, r.perSecond / 1000, 50_000);
+  const paceDocs = pace ? rate(pace.documents) : undefined;
+  const paceApi = pace ? rate(pace.api) : undefined;
+  const paceMisses = pace ? rate(pace.notFound) : undefined;
+  const cooling = new Map<string, number>();
+  const addressKey = (req: IncomingMessage) => `v:${visitorHash(parsed.secret, addressOf(req))}`;
+  /** Whether this request is over pace (and which limit), counting it if not. */
+  const paceOf = (req: IncomingMessage, res: ServerResponse, path: string): PaceKind | undefined => {
+    if (!pace) return undefined;
+    const get = (n: string) => header(req.headers, n);
+    const now = Date.now();
+    // Browsers send Sec-Fetch-* on everything (Chrome, Edge, Firefox, Safari 16.4+): they are never
+    // paced by address, so people behind one office or carrier address are never slowed.
+    const browser = get("sec-fetch-dest") !== undefined;
+    const tool = browser ? undefined : toolOf(get("user-agent"));
+    if (!browser && !(tool && BENIGN_TOOL_FAMILIES.has(tool.family))) {
+      const key = addressKey(req);
+      res.once("finish", () => {
+        const st = res.statusCode;
+        if ((st === 404 || st === 405 || st === 410) && !paceMisses!.take(key)) {
+          cooling.set(key, Date.now() + 1000 / pace.notFound.perSecond);
+          if (cooling.size > 50_000) for (const [k, until] of cooling) if (until < Date.now()) cooling.delete(k);
+        }
+      });
+      if ((cooling.get(key) ?? 0) > now) return "notfound";
+      if ((req.method === "GET" || req.method === "HEAD") && requestKind(path) === "document" && !isSpeculativeHeaders(get) && !paceDocs!.take(key, now)) return "document";
+    }
+    if (required?.(path)) {
+      const sid = cookieValue(get("cookie"), SESSION_COOKIE);
+      if (!paceApi!.take(sid ? `s:${sid}` : addressKey(req), now)) return "api";
+    }
+    return undefined;
+  };
+  // Tagged pages served per visitor (keyed hash): a page's own first calls may beat its script's first
+  // report. `pages` counts pages in a row with no verified verdict; a live script resets it.
+  const grace = new Map<string, { at: number; left: number; pages: number }>();
+  const visitorOf = (req: IncomingMessage) => (collect.addresses !== "off" ? visitorHash(parsed.secret, addressOf(req)) : undefined);
 
   async function proxy(req: ReguardRequest, res: ServerResponse): Promise<void> {
     try {
@@ -331,6 +425,21 @@ export function reguard(options: ReguardOptions = {}): ReguardMiddleware {
       return;
     }
     core.track(req, res);
+    if (denyMaps) {
+      if (/\.map$/i.test(path)) {
+        res.statusCode = 404;
+        res.setHeader("cache-control", "no-store");
+        res.end();
+        return;
+      }
+      stripSourceMapHeaders(res);
+    }
+    const paced = paceOf(req, res, path);
+    if (paced) {
+      PACED.set(req, paced);
+      paceResponse(req, res);
+      return;
+    }
     // Pages the site keeps out of Reguard get no tag (and no summaries: see track). Blocking still
     // applies there, from the verdict the visitor earned elsewhere: it reads a cookie, sends nothing.
     const injection = options.inject !== false && !skipped(path) ? injectTag(req, res, tag) : undefined;
@@ -338,10 +447,52 @@ export function reguard(options: ReguardOptions = {}): ReguardMiddleware {
       (v) => {
         req.reguard = v;
         req.reDetect = v;
-        if (blockCfg && v?.flagged({ labels: blockCfg.labels })) {
-          injection?.cancel();
-          blockResponse(req, res, blockCfg.status);
-          return;
+        if (blockCfg) {
+          const opt = { labels: blockCfg.labels, minStage: blockCfg.minStage };
+          let deny = !!v?.flagged(opt) || !!core.pushedFor(req, !!v)?.flagged(opt);
+          const fresh = !!v && verdictAgeMs(v) <= blockCfg.maxAgeMs;
+          if (required && fresh) {
+            const g = grace.get(visitorOf(req) ?? "");
+            if (g) g.pages = 0; // the script is alive on this visitor's pages
+          }
+          if (!deny && required?.(path) && !fresh) {
+            const now = Date.now();
+            // A verified verdict that has aged (an open page back from idle; its script refreshes as
+            // the page calls): a few calls, once per verdict. A lifted cookie gets these once.
+            let r = v ? refresh.get(`${v.sid}:${v.exp}`) : undefined;
+            if (v && !r) {
+              r = { until: now + blockCfg.refreshMs, left: blockCfg.refreshRequests };
+              refresh.set(`${v.sid}:${v.exp}`, r);
+              if (refresh.size > 50_000) for (const [k, x] of refresh) if (x.until < now) refresh.delete(k);
+            }
+            if (r && now <= r.until && r.left > 0) r.left--;
+            else {
+              const key = visitorOf(req);
+              const g = key ? grace.get(key) : undefined;
+              if (g && now - g.at <= blockCfg.graceMs && g.left > 0) g.left--;
+              else deny = true;
+            }
+          }
+          if (deny) {
+            injection?.cancel();
+            blockResponse(req, res, blockCfg.status);
+            return;
+          }
+          if (required && !required(path) && req.method !== "HEAD" && wantsPage((n) => header(req.headers, n))) {
+            const key = visitorOf(req);
+            // Only a page actually served (an HTML answer, which carries the tag) opens a grace and
+            // counts as a page: a redirect loads no script, so it does neither.
+            if (key)
+              onHeaders(res, (status, contentType) => {
+                if (!/^\s*text\/html/i.test(contentType) || (status >= 300 && status < 400) || status === 204) return;
+                const g = grace.get(key) ?? { at: 0, left: 0, pages: 0 };
+                g.pages = fresh ? 0 : g.pages + 1;
+                g.at = Date.now();
+                g.left = g.pages <= blockCfg.gracePages ? blockCfg.graceRequests : 0;
+                grace.set(key, g);
+                if (grace.size > 50_000) for (const [k, x] of grace) if (Date.now() - x.at > 10 * 60_000) grace.delete(k);
+              });
+          }
         }
         next();
       },
@@ -359,6 +510,37 @@ export function reguard(options: ReguardOptions = {}): ReguardMiddleware {
 }
 
 export default reguard;
+
+/**
+ * Calls `cb` once, as the response's headers go out (`writeHead`, or implicitly on the first write or
+ * `end`, which Node routes through `writeHead` too), with the status and content type.
+ */
+function onHeaders(res: ServerResponse, cb: (status: number, contentType: string) => void): void {
+  const writeHead = res.writeHead as unknown as (...a: unknown[]) => unknown;
+  let done = false;
+  (res as unknown as { writeHead: (...a: unknown[]) => unknown }).writeHead = function (this: ServerResponse, ...a: unknown[]) {
+    const out = writeHead.apply(this, a);
+    if (!done) {
+      done = true;
+      let contentType = String(res.getHeader("content-type") ?? "");
+      if (!contentType) {
+        // Headers handed straight to writeHead (no setHeader before) aren't visible to getHeader.
+        const h = a.find((x, i) => i > 0 && x !== null && typeof x === "object");
+        if (Array.isArray(h)) {
+          for (let i = 0; i + 1 < h.length; i += 2) if (String(h[i]).toLowerCase() === "content-type") contentType = String(h[i + 1]);
+        } else if (h) {
+          for (const [k, v] of Object.entries(h as Record<string, unknown>)) if (k.toLowerCase() === "content-type") contentType = String(v);
+        }
+      }
+      try {
+        cb(res.statusCode, contentType);
+      } catch {
+        /* never into the app's response */
+      }
+    }
+    return out;
+  };
+}
 
 function blockResponse(req: IncomingMessage, res: ServerResponse, status: number): void {
   const page = wantsPage((n) => header(req.headers, n));
@@ -407,7 +589,7 @@ function injectTag(req: IncomingMessage, res: ServerResponse, tag: Buffer): { ca
     const buf = held.length === 1 ? held[0]! : Buffer.concat(held);
     const text = buf.toString("latin1"); // one char per byte: indexes are byte offsets
     const lower = text.toLowerCase();
-    const headClose = lower.indexOf("</head");
+    const headClose = lower.search(/<\/head[\t\n\f\r >]/); // not </header>
     if (headClose === -1 && !final && buf.length < SCAN_LIMIT) return null;
     mode = "pass";
     held = [];
@@ -535,6 +717,8 @@ interface ServerEvent {
   headers: Record<string, string>;
   client: Record<string, unknown>;
   exchange?: ExchangeDescription;
+  /** reguard() answered 429 for going faster than a person (block.pace). */
+  pace?: PaceKind;
 }
 
 const HOP_BY_HOP = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length"]);
@@ -561,8 +745,48 @@ export function createReDetect(opts: ReDetectServerOptions) {
   const queue: ServerEvent[] = [];
   let inflight: Promise<void> | undefined;
 
+  // Claims the collector sends back with its reply to a batch: sessions by id, visitors by keyed
+  // hash. Blocking can then act without the browser (no script, dropped cookies, a lifted verdict).
+  const pushed = new Map<string, { claims: VerdictClaim[]; until: number }>();
+  const PUSHED_TTL_MS = 10 * 60_000;
+  const isClaims = (c: unknown): c is VerdictClaim[] =>
+    Array.isArray(c) && c.every((x) => !!x && typeof (x as VerdictClaim).rule === "string" && typeof (x as VerdictClaim).label === "string" && typeof (x as VerdictClaim).stage === "string");
+  const absorb = (body: unknown) => {
+    const f = (body as { flagged?: { sessions?: Array<{ sid?: unknown; claims?: unknown }>; visitors?: Array<{ visitor?: unknown; claims?: unknown }> } } | null)?.flagged;
+    if (!f) return;
+    const now = Date.now();
+    for (const x of f.sessions ?? []) if (typeof x.sid === "string" && isClaims(x.claims)) pushed.set(`s:${x.sid}`, { claims: x.claims, until: now + PUSHED_TTL_MS });
+    for (const x of f.visitors ?? []) if (typeof x.visitor === "string" && isClaims(x.claims)) pushed.set(`v:${x.visitor}`, { claims: x.claims, until: now + PUSHED_TTL_MS });
+    if (pushed.size > 50_000) for (const [k, e] of pushed) if (e.until < now) pushed.delete(k);
+  };
+  /**
+   * What the collector last said about this request's session or visitor; null when nothing is
+   * flagged. Visitor flags are keyed by the address, which offices and carriers share: they only
+   * apply to requests without a verified verdict (`verified: false`), never to a person's live session.
+   */
+  const pushedFor = (req: IncomingMessage, verified = false): Verdict | null => {
+    if (!pushed.size) return null;
+    const sid = cookieValue(header(req.headers, "cookie"), SESSION_COOKIE);
+    const address = collect.addresses !== "off" && !verified ? addressOf(req) : "";
+    const now = Date.now();
+    const claims: VerdictClaim[] = [];
+    for (const k of [sid ? `s:${sid}` : "", address ? `v:${visitorHash(secret, address)}` : ""]) {
+      const e = k ? pushed.get(k) : undefined;
+      if (e && e.until > now) claims.push(...e.claims);
+    }
+    return claims.length ? pushedVerdict(sid ?? "", opts.site, claims) : null;
+  };
+
+  // The collector answers 429 once the site's plan is over its monthly limit: summaries would only
+  // be refused, so they are dropped (not sent) for a while.
+  let refusedUntil = 0;
+  const REFUSED_BACKOFF_MS = 5 * 60_000;
   const flush = async (): Promise<void> => {
     while (queue.length) {
+      if (Date.now() < refusedUntil) {
+        queue.length = 0;
+        return;
+      }
       const events = queue.splice(0, 500);
       try {
         const res = await doFetch(`${collector}/v1/server`, {
@@ -570,15 +794,23 @@ export function createReDetect(opts: ReDetectServerOptions) {
           headers: { "content-type": "application/json", authorization: `Bearer ${opts.siteKey}` },
           body: JSON.stringify({ site: opts.site, collect: collectReport(collect), events }),
         });
+        if (res.status === 429) {
+          refusedUntil = Date.now() + REFUSED_BACKOFF_MS;
+          onError(new Error("collector answered 429 to /v1/server (monthly usage limit): summaries paused for 5 minutes"));
+          queue.length = 0;
+          return;
+        }
         if (!res.ok) onError(new Error(`collector answered ${res.status} to /v1/server`));
+        else absorb(await res.json().catch(() => null));
       } catch (e) {
         onError(e); // dropped: summaries are best-effort and must never back up the app
       }
     }
   };
-  const timer = setInterval(() => {
+  const flushSoon = () => {
     if (queue.length && !inflight) inflight = flush().finally(() => (inflight = undefined));
-  }, opts.flushIntervalMs ?? 2000);
+  };
+  const timer = setInterval(flushSoon, opts.flushIntervalMs ?? 2000);
   timer.unref();
 
   /** Verify the visitor's verdict from a Cookie header. Null when absent, forged, expired or another session's. */
@@ -590,7 +822,8 @@ export function createReDetect(opts: ReDetectServerOptions) {
       const sid = cookieValue(header(h, "cookie"), SESSION_COOKIE);
       const url = req.originalUrl ?? req.url ?? "/";
       const secure = secureRequest(req);
-      if (!sid && !opts.includeSessionless) {
+      const pace = PACED.get(req);
+      if (!sid && !opts.includeSessionless && !pace) {
         // Requests without a session can only be grouped by the visitor's address: with addresses
         // "off" there is nothing to group them by, so they are not sent at all.
         if (opts.watchSessionless === false || collect.addresses === "off") return;
@@ -663,7 +896,10 @@ export function createReDetect(opts: ReDetectServerOptions) {
         },
         ...(visitor ? { visitor } : {}),
         ...(exchange ? { exchange: withoutEndpoint(exchange, pages, hash) } : {}),
+        ...(pace ? { pace } : {}),
       });
+      // Going faster than a person: Reguard judges now, not at the next tick.
+      if (pace) flushSoon();
     } catch (e) {
       onError(e);
     }
@@ -751,6 +987,8 @@ export function createReDetect(opts: ReDetectServerOptions) {
     route,
     track,
     readVerdict,
+    /** Claims the collector pushed back for this request's session or visitor (null: none). */
+    pushedFor,
     /** For fetch-style handlers (Next.js route handlers, edge functions): pass `request.headers`. */
     readVerdictFromHeaders: (headers: { get(name: string): string | null }) => readVerdict(headers.get("cookie")),
     /** Send queued summaries now (e.g. before shutdown). */

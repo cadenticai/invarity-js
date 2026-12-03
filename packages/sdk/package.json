@@ -1,6 +1,6 @@
 {
   "name": "@re-detect/sdk",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "main": "./dist/index.mjs",
@@ -31,12 +31,12 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/hk8xb/reguard-js.git",
+    "url": "git+https://github.com/cadenticai/reguard-js.git",
     "directory": "packages/sdk"
   },
   "homepage": "https://reguard.site/docs/",
   "bugs": {
-    "url": "https://github.com/hk8xb/reguard-js/issues"
+    "url": "https://github.com/cadenticai/reguard-js/issues"
   },
   "devDependencies": {
     "@re-detect/shared": "0.1.0"

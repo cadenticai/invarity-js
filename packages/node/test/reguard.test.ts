@@ -1,6 +1,7 @@
 // reguard(): the one-line middleware (proxy /_s/*, inject the tag, verdicts, blocking, summaries).
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { createHmac } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { formatSiteKey, signVerdict, type VerdictPayload } from "@re-detect/shared";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -29,6 +30,10 @@ interface Seen {
   body: string;
 }
 const seen: Seen[] = [];
+/** What the stand-in answers to a batch of summaries (POST /_s/v1/server); unset: 202 and an echo. */
+let serverReply: unknown;
+/** Status for POST /_s/v1/server when `serverReply` is set (default 200). */
+let serverStatus: number | undefined;
 let collector: Server;
 let collectorUrl = "";
 beforeAll(async () => {
@@ -42,6 +47,12 @@ beforeAll(async () => {
       res.setHeader("cache-control", "public, max-age=300");
       res.write("/* reguard ");
       setTimeout(() => res.end("sdk */"), 5); // arrives in two pieces
+      return;
+    }
+    if (req.url === "/_s/v1/server" && serverReply !== undefined) {
+      res.statusCode = serverStatus ?? 200;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(serverReply));
       return;
     }
     res.statusCode = req.url?.startsWith("/_s/v1/init") ? 200 : 202;
@@ -64,9 +75,12 @@ async function closeApp(): Promise<void> {
   await new Promise<void>((r) => server.close(() => r()));
 }
 afterEach(async () => {
-  seen.length = 0;
+  // Close first: closing flushes queued summaries, which must not land in the next test's `seen`.
   await Promise.all(opened.splice(0).map((m) => m.close()));
   await closeApp();
+  seen.length = 0;
+  serverReply = undefined;
+  serverStatus = undefined;
 });
 
 type Handler = (req: IncomingMessage & { reguard?: unknown; reDetect?: unknown; body?: unknown }, res: ServerResponse) => void;
@@ -178,6 +192,15 @@ describe("adding the script tag", () => {
     expect(text).toBe(`<!doctype html><html><head>${TAG}<title>Shop</title></head><body>Hello</body></html>`);
   });
 
+  it("never mistakes </header> for </head>", async () => {
+    const noHead = "<html><body><header>h</header><main>m</main></body></html>";
+    let base = await serve(html(noHead));
+    expect(await (await fetch(base)).text()).toBe(noHead);
+    await closeApp();
+    base = await serve(html("<html><title>t</title></head ><body><header>h</header></body></html>"));
+    expect(await (await fetch(base)).text()).toBe(`<html><title>t</title>${TAG}</head ><body><header>h</header></body></html>`);
+  });
+
   it("works when the page streams in pieces, split anywhere, and keeps non-UTF-8 bytes intact", async () => {
     const base = await serve((_req, res) => {
       res.writeHead(200, { "Content-Type": "text/html; charset=iso-8859-1" });
@@ -280,6 +303,98 @@ describe("blocking", () => {
     await closeApp();
     base = await serve(app404, { block: { labels: ["unauthorized_extraction"], status: 403 } });
     expect((await fetch(base, { headers: { cookie } })).status).toBe(403);
+  });
+});
+
+describe("blocking without the browser", () => {
+  const app: Handler = (req, res) => {
+    if (req.url?.startsWith("/api/")) {
+      res.setHeader("content-type", "application/json");
+      res.end('{"ok":true}');
+      return;
+    }
+    res.setHeader("content-type", "text/html");
+    res.end("<html><head></head><body>page</body></html>");
+  };
+  const claim = { rule: "exploration.claim.crawler_plus_enumeration", label: "automated_exploration", stage: "candidate" };
+  const until = async (ok: () => Promise<boolean>) => {
+    for (let i = 0; i < 40 && !(await ok()); i++) await new Promise((r) => setTimeout(r, 25));
+  };
+
+  it("blocks the sessions and visitors the collector flags in its reply, with no verdict cookie at all", async () => {
+    const sid = "b".repeat(24);
+    const visitor = createHmac("sha256", SECRET).update("visitor:127.0.0.1").digest("base64url").slice(0, 22);
+    serverReply = { applied: 1, flagged: { sessions: [{ sid, claims: [claim] }], visitors: [{ visitor, claims: [claim] }] } };
+    const base = await serve(app, { block: true, flushIntervalMs: 20 });
+    expect((await fetch(`${base}/api/items`, { headers: { cookie: `_s=${sid}` } })).status).toBe(200); // reported, not yet flagged
+    await until(async () => seen.some((x) => x.url === "/_s/v1/server"));
+    await new Promise((r) => setTimeout(r, 50));
+    expect((await fetch(`${base}/api/items`, { headers: { cookie: `_s=${sid}` } })).status).toBe(429);
+    expect((await fetch(`${base}/api/items`)).status).toBe(429); // the same visitor without any cookie
+    expect((await fetch(`${base}/_s/sdk.js`)).status).toBe(200); // never /_s/*
+    // Someone else behind the same address, with a live clean session of their own: not blocked.
+    const neighbour = `_s=${"c".repeat(24)}; _sv=${await signVerdict(SECRET, payload({ sid: "c".repeat(24), claims: [], exp: Date.now() + 10 * 60_000 }))}`;
+    expect((await fetch(`${base}/api/items`, { headers: { cookie: neighbour } })).status).toBe(200);
+    await closeApp();
+    const narrow = await serve(app, { block: { labels: ["rea"] }, flushIntervalMs: 20 });
+    expect((await fetch(`${narrow}/api/items`, { headers: { cookie: `_s=${sid}` } })).status).toBe(200);
+  });
+
+  it("require: those routes need a fresh verdict; each tagged page opens a short grace for its first calls", async () => {
+    const base = await serve(app, { block: { require: ["/api/*"], requireGraceRequests: 2, requireRefreshRequests: 5 } });
+    expect((await fetch(`${base}/api/items`)).status).toBe(429); // never ran the page
+    expect((await fetch(base, { headers: { accept: "text/html" } })).status).toBe(200);
+    expect((await fetch(`${base}/api/items`)).status).toBe(200);
+    expect((await fetch(`${base}/api/items`)).status).toBe(200);
+    expect((await fetch(`${base}/api/items`)).status).toBe(429); // grace spent
+    const fresh = `_s=${"a".repeat(24)}; _sv=${await signVerdict(SECRET, payload({ claims: [], exp: Date.now() + 10 * 60_000 }))}`;
+    expect((await fetch(`${base}/api/items`, { headers: { cookie: fresh } })).status).toBe(200);
+    const stale = `_s=${"a".repeat(24)}; _sv=${await signVerdict(SECRET, payload({ claims: [], exp: Date.now() + 10 * 60_000 - 61_000 }))}`;
+    // An aged verdict gets a short refresh grace once (an open page back from idle), then ages out.
+    for (let i = 0; i < 5; i++) expect((await fetch(`${base}/api/items`, { headers: { cookie: stale } })).status).toBe(200);
+    expect((await fetch(`${base}/api/items`, { headers: { cookie: stale } })).status).toBe(429); // a lifted verdict ages out
+    expect((await fetch(`${base}/other`)).status).toBe(200); // other routes are unaffected
+  });
+
+  it("require: only pages actually served open a grace; a redirect counts as nothing", async () => {
+    const redirecting: Handler = (req, res) => {
+      if (req.url === "/go") {
+        res.statusCode = 302;
+        res.setHeader("location", "/");
+        res.setHeader("content-type", "text/html");
+        res.end("<p>Found. Redirecting to /</p>");
+        return;
+      }
+      if (req.url?.startsWith("/api/")) {
+        res.setHeader("content-type", "application/json");
+        res.end('{"ok":true}');
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" }); // headers only via writeHead
+      res.end("<html><head></head><body>page</body></html>");
+    };
+    const base = await serve(redirecting, { block: { require: ["/api/*"], requireGracePages: 1 } });
+    const nav = { accept: "text/html", "sec-fetch-dest": "document" };
+    expect((await fetch(`${base}/go`, { headers: nav, redirect: "manual" })).status).toBe(302);
+    expect((await fetch(`${base}/api/items`)).status).toBe(429); // the redirect opened no grace
+    expect((await fetch(base, { headers: nav })).status).toBe(200); // the page it led to: page 1 of 1
+    expect((await fetch(`${base}/api/items`)).status).toBe(200); // its grace
+  });
+
+  it("require: a visitor whose script never reports stops earning grace after a few pages; a live script resets it", async () => {
+    const base = await serve(app, { block: { require: ["/api/*"], requireGracePages: 2 } });
+    const page = () => fetch(base, { headers: { accept: "text/html" } });
+    const api = (cookie?: string) => fetch(`${base}/api/items`, { headers: cookie ? { cookie } : {} });
+    for (let i = 0; i < 2; i++) {
+      expect((await page()).status).toBe(200);
+      expect((await api()).status).toBe(200); // pages 1 and 2: grace
+    }
+    expect((await page()).status).toBe(200); // the page itself still loads
+    expect((await api()).status).toBe(429); // page 3 without a report: no grace
+    const fresh = `_s=${"a".repeat(24)}; _sv=${await signVerdict(SECRET, payload({ claims: [], exp: Date.now() + 10 * 60_000 }))}`;
+    expect((await api(fresh)).status).toBe(200); // the script reported: reset
+    expect((await page()).status).toBe(200);
+    expect((await api()).status).toBe(200); // grace again
   });
 });
 
@@ -478,3 +593,146 @@ describe("without a key", () => {
     }
   });
 });
+
+describe("pace: faster than a person", () => {
+  const app: Handler = (req, res) => {
+    if (req.url?.startsWith("/missing")) {
+      res.statusCode = 404;
+      res.end("not found");
+      return;
+    }
+    if (req.url?.startsWith("/api/")) {
+      res.setHeader("content-type", "application/json");
+      res.end('{"ok":true}');
+      return;
+    }
+    if (req.url?.startsWith("/static/")) {
+      res.setHeader("content-type", "text/javascript");
+      res.setHeader("SourceMap", "/static/app.js.map");
+      res.writeHead(200, { "X-SourceMap": "/static/app.js.map" });
+      res.end("void 0;\n//# sourceMappingURL=app.js.map");
+      return;
+    }
+    res.setHeader("content-type", "text/html");
+    res.end("<html><head></head><body>page</body></html>");
+  };
+  const browser = { "sec-fetch-dest": "document", "sec-fetch-mode": "navigate", accept: "text/html" };
+  const until = async (ok: () => boolean) => {
+    for (let i = 0; i < 40 && !ok(); i++) await new Promise((r) => setTimeout(r, 25));
+  };
+
+  it("pages: a client that doesn't present as a browser gets a burst, then 429; browsers and search crawlers never do", async () => {
+    const base = await serve(app, { block: { pace: { documents: { burst: 3, perSecond: 0.001 } } }, flushIntervalMs: 60_000 });
+    const statuses: number[] = [];
+    for (let i = 0; i < 5; i++) statuses.push((await fetch(`${base}/docs/page-${i}`)).status);
+    expect(statuses).toEqual([200, 200, 200, 429, 429]);
+    const paced = await fetch(`${base}/docs/page-9`);
+    expect(paced.headers.get("retry-after")).toBe("2");
+    expect(await paced.json()).toMatchObject({ error: expect.stringContaining("Slow down") });
+    // The same address in a browser (an office or carrier address shared with the tool): never paced.
+    for (let i = 0; i < 6; i++) expect((await fetch(`${base}/docs/b-${i}`, { headers: browser })).status).toBe(200);
+    for (let i = 0; i < 6; i++) expect((await fetch(`${base}/docs/g-${i}`, { headers: { "user-agent": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)" } })).status).toBe(200);
+    // Reguard hears about it at once, without waiting for the (here: one-minute) flush tick.
+    await until(() => seen.some((x) => x.url === "/_s/v1/server" && x.body.includes('"pace":"document"')));
+    const batch = seen.find((x) => x.url === "/_s/v1/server" && x.body.includes('"pace":"document"'));
+    expect(batch).toBeDefined();
+    expect(JSON.parse(batch!.body).events.find((e: { pace?: string }) => e.pace)).toMatchObject({ pace: "document", status: 429, visitor: expect.any(String) });
+  });
+
+  it("not-found answers: a client probing paths cools down; a browser's missing page doesn't count", async () => {
+    const base = await serve(app, { block: { pace: { notFound: { burst: 2, perSecond: 0.001 } } } });
+    for (let i = 0; i < 4; i++) expect((await fetch(`${base}/missing/b-${i}`, { headers: browser })).status).toBe(404);
+    expect((await fetch(`${base}/docs/ok`, { headers: browser })).status).toBe(200);
+    expect((await fetch(`${base}/missing/a`)).status).toBe(404);
+    expect((await fetch(`${base}/missing/b`)).status).toBe(404);
+    expect((await fetch(`${base}/missing/c`)).status).toBe(404); // the third miss runs the bucket out
+    await new Promise((r) => setTimeout(r, 20));
+    expect((await fetch(`${base}/docs/ok`)).status).toBe(429); // cooling down, whatever it asks for
+    expect((await fetch(`${base}/docs/ok`, { headers: browser })).status).toBe(200); // a browser at the same address isn't
+  });
+
+  it("API calls on require routes: per page session, with a live verdict too", async () => {
+    const base = await serve(app, { block: { require: ["/api/*"], pace: { api: { burst: 3, perSecond: 0.001 } } } });
+    const fresh = `_s=${"a".repeat(24)}; _sv=${await signVerdict(SECRET, payload({ claims: [], exp: Date.now() + 10 * 60_000 }))}`;
+    const statuses: number[] = [];
+    for (let i = 0; i < 5; i++) statuses.push((await fetch(`${base}/api/items/${i}`, { headers: { cookie: fresh, "sec-fetch-dest": "empty" } })).status);
+    expect(statuses).toEqual([200, 200, 200, 429, 429]);
+    const other = `_s=${"d".repeat(24)}; _sv=${await signVerdict(SECRET, payload({ sid: "d".repeat(24), claims: [], exp: Date.now() + 10 * 60_000 }))}`;
+    expect((await fetch(`${base}/api/items/1`, { headers: { cookie: other, "sec-fetch-dest": "empty" } })).status).toBe(200); // another page has its own
+    expect((await fetch(`${base}/docs/x`, { headers: browser })).status).toBe(200); // pages aren't API calls
+  });
+
+  it("off with pace: false; the default is generous enough for an SPA's burst on load", async () => {
+    const off = await serve(app, { block: { pace: false } });
+    for (let i = 0; i < 40; i++) expect((await fetch(`${off}/docs/p-${i}`)).status).toBe(200);
+    await closeApp();
+    const base = await serve(app, { block: { require: ["/api/*"] } });
+    const fresh = `_s=${"a".repeat(24)}; _sv=${await signVerdict(SECRET, payload({ claims: [], exp: Date.now() + 10 * 60_000 }))}`;
+    const burst = await Promise.all(Array.from({ length: 30 }, (_, i) => fetch(`${base}/api/w/${i}`, { headers: { cookie: fresh, "sec-fetch-dest": "empty" } })));
+    expect(burst.every((r) => r.status === 200)).toBe(true);
+  });
+});
+
+describe("source maps", () => {
+  const app: Handler = (req, res) => {
+    if (req.url?.endsWith(".map")) {
+      res.setHeader("content-type", "application/json");
+      res.end('{"version":3,"sourcesContent":["secret"]}');
+      return;
+    }
+    res.setHeader("content-type", "text/javascript");
+    res.setHeader("SourceMap", "/static/app.js.map");
+    res.writeHead(200, { "X-SourceMap": "/static/app.js.map" });
+    res.end("void 0;");
+  };
+
+  it("with block, maps answer 404 and SourceMap headers are dropped; the request is still reported", async () => {
+    const base = await serve(app, { block: true, flushIntervalMs: 20 });
+    const map = await fetch(`${base}/static/app.js.map`);
+    expect(map.status).toBe(404);
+    expect(await map.text()).toBe("");
+    const js = await fetch(`${base}/static/app.js`);
+    expect(js.status).toBe(200);
+    expect(js.headers.get("sourcemap")).toBeNull();
+    expect(js.headers.get("x-sourcemap")).toBeNull();
+    for (let i = 0; i < 40 && !seen.some((x) => x.url === "/_s/v1/server"); i++) await new Promise((r) => setTimeout(r, 25));
+    expect(seen.find((x) => x.url === "/_s/v1/server")?.body).toContain('"status":404');
+  });
+
+  it("served as usual without block, or with sourceMaps: \"allow\"", async () => {
+    const base = await serve(app);
+    expect((await fetch(`${base}/static/app.js.map`)).status).toBe(200);
+    expect((await fetch(`${base}/static/app.js`)).headers.get("sourcemap")).toBe("/static/app.js.map");
+    await closeApp();
+    const allowed = await serve(app, { block: true, sourceMaps: "allow" });
+    expect((await fetch(`${allowed}/static/app.js.map`)).status).toBe(200);
+  });
+});
+
+describe("quiet SDK support", () => {
+  it("with require, the tag asks the page to keep its verdict fresh (half the allowed age)", async () => {
+    const base = await serve(html(), { block: { require: ["/api/*"] } });
+    expect(await (await fetch(base, { headers: { accept: "text/html" } })).text()).toContain('data-site="shop" data-fresh="30"');
+    await closeApp();
+    const plain = await serve(html(), { block: true });
+    expect(await (await fetch(plain, { headers: { accept: "text/html" } })).text()).toContain(TAG);
+  });
+
+  it("backs off when the collector refuses summaries over the monthly limit", async () => {
+    serverReply = { error: "monthly usage limit reached" };
+    serverStatus = 429;
+    const errors: unknown[] = [];
+    const base = await serve(html(), { flushIntervalMs: 20, onError: (e) => errors.push(e) });
+    const mw = opened[opened.length - 1] as unknown as { flush(): Promise<void> };
+    await fetch(`${base}/docs/a`, { headers: { cookie: `_s=${"a".repeat(24)}` } });
+    for (let i = 0; i < 40 && !seen.some((x) => x.url === "/_s/v1/server"); i++) await new Promise((r) => setTimeout(r, 25));
+    const batches = () => seen.filter((x) => x.url === "/_s/v1/server").length;
+    expect(batches()).toBe(1);
+    for (let i = 0; i < 5; i++) await fetch(`${base}/docs/b-${i}`, { headers: { cookie: `_s=${"a".repeat(24)}` } });
+    await new Promise((r) => setTimeout(r, 30));
+    await mw.flush();
+    expect(batches()).toBe(1); // nothing more sent while refused
+    expect(String(errors[0])).toContain("429");
+  });
+});
+

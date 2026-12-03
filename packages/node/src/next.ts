@@ -1,14 +1,14 @@
 /**
- * @re-detect/node/next: Reguard for Next.js. Runtime-neutral (no node: imports), so it also runs
+ * reguard/next: Reguard for Next.js. Runtime-neutral (no node: imports), so it also runs
  * in middleware and on the edge runtime.
  *
  *   // next.config.js
- *   import { withReguard } from "@re-detect/node/next";
+ *   import { withReguard } from "reguard/next";
  *   export default withReguard({ ...yourConfig });
  *
  *   // app/layout.tsx
  *   import Script from "next/script";
- *   import { reguardScriptProps } from "@re-detect/node/next";
+ *   import { reguardScriptProps } from "reguard/next";
  *   <Script {...reguardScriptProps()} />
  *   // what Reguard receives: reguardScriptProps({ collect: { pages: "hashed", skip: ["/account/*"] } })
  *
@@ -18,7 +18,17 @@
  *   // middleware.ts: answer flagged visitors with 429, like reguard({ block: true }) in Express
  *   export const middleware = reguardMiddleware({ block: true });
  */
-import { type CollectOptions, collectAttributes, parseSiteKey, resolveCollect } from "@re-detect/shared";
+import {
+  Allowance,
+  BENIGN_TOOL_FAMILIES,
+  type CollectOptions,
+  collectAttributes,
+  isSpeculativeHeaders,
+  parseSiteKey,
+  requestKind,
+  resolveCollect,
+  toolOf,
+} from "@re-detect/shared";
 import {
   BLOCK_HTML,
   BLOCK_JSON,
@@ -28,6 +38,8 @@ import {
   collectorBase,
   envValue,
   isReguardPath,
+  PACE_JSON,
+  PACE_RETRY_AFTER,
   readVerdictFrom,
   type Verdict,
   wantsPage,
@@ -110,13 +122,32 @@ export function reguardScriptProps(options: { key?: string; collect?: Omit<Colle
  * `reguard({ block: true })` in Express: status 429 (or `status`) with Retry-After, a short page for
  * page loads and JSON otherwise. `block: true` acts on any claim; `{ labels }` narrows it. Reguard's
  * own /_s/* is never blocked. Everyone else gets `undefined`, so Next carries on.
+ *
+ * With `block` it also paces pages for clients that don't present as a browser (`block.pace`; each
+ * edge instance counts on its own) and denies source maps (`sourceMaps`, default "deny" with
+ * `block`): keep `*.map` in your middleware matcher for that.
  */
-export function reguardMiddleware(options: { block?: BlockOption; key?: string } = {}): (request: Request) => Promise<Response | undefined> {
+export function reguardMiddleware(options: { block?: BlockOption; key?: string; sourceMaps?: "deny" | "allow" } = {}): (request: Request) => Promise<Response | undefined> {
   const block = blockConfig(options.block);
+  const denyMaps = (options.sourceMaps ?? (block ? "deny" : "allow")) === "deny";
+  const pace = block?.pace;
+  const pages = pace ? new Allowance(pace.documents.burst, pace.documents.perSecond / 1000, 50_000) : undefined;
   return async (request) => {
-    if (!block || isReguardPath(new URL(request.url).pathname)) return undefined;
+    const path = new URL(request.url).pathname;
+    if (isReguardPath(path)) return undefined;
+    if (denyMaps && /\.map$/i.test(path)) return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+    if (!block) return undefined;
+    const get = (n: string) => request.headers.get(n) ?? undefined;
+    // Browsers send Sec-Fetch-*: never paced by address (offices, carriers). Search crawlers aren't either.
+    if (pages && get("sec-fetch-dest") === undefined && (request.method === "GET" || request.method === "HEAD")) {
+      const tool = toolOf(get("user-agent"));
+      const address = get("x-forwarded-for")?.split(",")[0]?.trim() || get("x-real-ip") || "";
+      if (!(tool && BENIGN_TOOL_FAMILIES.has(tool.family)) && address && requestKind(path) === "document" && !isSpeculativeHeaders(get) && !pages.take(address)) {
+        return new Response(PACE_JSON, { status: 429, headers: { "content-type": "application/json", "retry-after": PACE_RETRY_AFTER, "cache-control": "no-store" } });
+      }
+    }
     const verdict = await reguardVerdict(request, { key: options.key });
-    if (!verdict?.flagged({ labels: block.labels })) return undefined;
+    if (!verdict?.flagged({ labels: block.labels, minStage: block.minStage })) return undefined;
     const page = wantsPage((n) => request.headers.get(n));
     return new Response(page ? BLOCK_HTML : BLOCK_JSON, {
       status: block.status,
