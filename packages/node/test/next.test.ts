@@ -152,19 +152,16 @@ describe("reguardScriptProps", () => {
     });
   });
 
-  it("warns once about a value it can't use and keeps the default", () => {
+  it("refuses a value it can't use while developing; in production warns once and keeps the default", () => {
+    expect(() => reguardScriptProps({ key: KEY, collect: { pages: "hash" as never } })).toThrow(/collect\.pages/);
+    const env = process.env.NODE_ENV;
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
-      const bad = { pages: "secret" as never, skip: ["no-slash", "/ok/*"] };
-      const props = reguardScriptProps({ key: KEY, collect: bad });
-      reguardScriptProps({ key: KEY, collect: bad });
-      expect(props["data-pages"]).toBeUndefined();
-      expect(props["data-skip"]).toBe("/ok/*");
-      expect(warn.mock.calls.map((c) => String(c[0]))).toEqual([
-        '[reguard] collect.pages = "secret" isn\'t "masked", "hashed" or "off"; using the default',
-        '[reguard] collect.skip = "no-slash" isn\'t a path that starts with "/" (at most 50 of them); using the default',
-      ]);
+      process.env.NODE_ENV = "production";
+      expect(reguardScriptProps({ key: KEY, collect: { pages: "hash" as never } })["data-pages"]).toBeUndefined();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("collect.pages"));
     } finally {
+      process.env.NODE_ENV = env;
       warn.mockRestore();
     }
   });

@@ -33,6 +33,8 @@ export interface ReDetectOptions {
   collect?: ReDetectCollect;
   /** Seconds a verdict may age while the page calls the site's own API (set by reguard with `block.require`). */
   fresh?: number;
+  /** A parent domain for Reguard's cookies (e.g. "example.com"), so sibling hosts (api.example.com) see the verdict. */
+  cookieDomain?: string;
 }
 
 export interface ReDetectCollect {

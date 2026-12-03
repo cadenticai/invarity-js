@@ -3,7 +3,7 @@
  * Selenium), by AI browser agents (browser-use, Skyvern, Stagehand) and by REA's own scenario
  * scripts.
  */
-import { callOrigin, sameOriginTarget } from "../provenance.js";
+import { callOrigin, sameOriginTarget, siblingTarget } from "../provenance.js";
 import type { Recorder } from "../recorder.js";
 import { every, fnSource, hooks, isNative, referenceGlobalKeys, safe } from "../util.js";
 
@@ -242,9 +242,11 @@ function hookEvaluateStacks(rec: Recorder): void {
   const read = (api: string) => () => inspect(api, "read");
   // The site's own API: same-origin calls only (third-party calls say nothing about this site).
   const apiCall = (api: string, target: unknown) => {
-    if (!sameOriginTarget(target, location.href)) return;
-    hooks.apiCall?.();
-    inspect(api, "api");
+    const same = sameOriginTarget(target, location.href);
+    // A sibling host under the cookie domain (api.example.com for www.example.com) reads the same
+    // verdict, so its calls keep it fresh too; only same-origin calls are checked for provenance.
+    if (same || (hooks.cookieDomain && siblingTarget(target, hooks.cookieDomain))) hooks.apiCall?.();
+    if (same) inspect(api, "api");
   };
   wrap(Storage.prototype, "getItem", read("Storage.getItem"));
   wrap(Performance.prototype, "getEntriesByType", read("Performance.getEntriesByType"));

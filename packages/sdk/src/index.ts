@@ -49,6 +49,13 @@ export interface ReDetectOptions {
    * Default: none, the SDK reports only when it has something to say.
    */
   fresh?: number;
+  /**
+   * A parent domain for Reguard's cookies (e.g. "example.com"), so a verdict earned on
+   * www.example.com is also sent to api.example.com. Checked by writing a cookie and reading it
+   * back (browsers refuse public suffixes such as vercel.app); when that fails, cookies stay on
+   * this host. Set by reguard as `data-cookie-domain`.
+   */
+  cookieDomain?: string;
 }
 
 export interface ReDetectCollect {
@@ -157,6 +164,7 @@ async function start(opts: ReDetectOptions): Promise<void> {
     path: collect.pages === "masked" ? normalizeEndpoint(location.pathname).slice(0, 256) : undefined,
     deviceId: opts.persistentId ? persistentDeviceId() : randomId(10),
     collect: collectReport(collect),
+    ...(opts.fresh && opts.fresh > 0 ? { fresh: Math.round(opts.fresh) } : {}),
   };
   // Cross-origin, the browser can't send this page's `_s` cookie to Reguard: name it in the body, so
   // a reload still links to the same investigation.
@@ -180,9 +188,17 @@ async function start(opts: ReDetectOptions): Promise<void> {
     return;
   }
   const config = { ...DEFAULT_CONFIG, ...session.config };
+  safe(() => useCookieDomain(opts.cookieDomain));
   // First-party session cookie: lets the collector attribute this tab's requests (documents, APIs,
   // assets) to the session and link reloads into one investigation. Security purpose only.
   safe(() => setCookie("_s", session.sid, 1800));
+  // A verdict from the start (no claims yet), so the site's server can tell a live page from a
+  // client that never ran one before the first report (collector 0.8+).
+  let verdictAt = -Infinity;
+  if (session.verdict) {
+    safe(() => setCookie("_sv", session.verdict!, 600));
+    verdictAt = performance.now();
+  }
 
   safe(() => startCaptureProbes(rec, config.tarpitNodes));
   // JIT-ratio monitor: verified dead on current V8 (precise coverage no longer slows optimized
@@ -242,7 +258,10 @@ async function start(opts: ReDetectOptions): Promise<void> {
       }
       const verdict = (await res.json()) as Verdict;
       // The signed verdict, for the site's own server to read (packages/node). First-party, short-lived.
-      if (verdict.token) safe(() => setCookie("_sv", verdict.token!, 600));
+      if (verdict.token) {
+        safe(() => setCookie("_sv", verdict.token!, 600));
+        verdictAt = performance.now();
+      }
       // Arm the debugger trap only once the collector has a baseline for this session, so a
       // pause nobody resumes always shows up as a stalled session rather than a missing one.
       if (!trapStarted) {
@@ -271,17 +290,17 @@ async function start(opts: ReDetectOptions): Promise<void> {
     const NEWS_GAP_MS = 2000;
     rec.watch(config.news!);
     rec.onNews = () => flushIn(Math.max(60, lastSentAt + NEWS_GAP_MS - performance.now()));
-    if (freshMs) {
-      // The page is using the site's API: keep its verdict fresh for the site's server. Sent at
-      // once from inside the page's own call (no timer, which a background tab would throttle),
-      // and only one refresh at a time.
-      let refreshing = false;
-      hooks.apiCall = () => {
-        if (refreshing || stopped || performance.now() - lastSentAt <= freshMs) return;
-        refreshing = true;
-        void send().finally(() => (refreshing = false));
-      };
-    }
+    // The page is using the site's API: keep its verdict fresh for the site's server. Sent at once
+    // from inside the page's own call (no timer, which a background tab would throttle), one refresh
+    // at a time: every `fresh` seconds on sites that require a live page, else once the verdict is
+    // past half its 10 minutes. An idle tab sends nothing.
+    const refreshAfterMs = freshMs || VERDICT_REFRESH_MS;
+    let refreshing = false;
+    hooks.apiCall = () => {
+      if (refreshing || stopped || performance.now() - Math.max(lastSentAt, verdictAt) <= refreshAfterMs) return;
+      refreshing = true;
+      void send().finally(() => (refreshing = false));
+    };
     if (rec.news || freshMs) flushIn(300);
     // The last report only if something a rule reads is still unsent.
     addEventListener("pagehide", () => {
@@ -335,9 +354,42 @@ function labRunTag(): string | undefined {
   }
 }
 
+/** Refresh the verdict on site activity once it is this old (half its 10 minutes). */
+const VERDICT_REFRESH_MS = 300_000;
+
+/** The cookie domain in use (validated), or undefined for this host only. */
+let cookieDomain: string | undefined;
+
 function setCookie(name: string, value: string, maxAgeSeconds: number): void {
   const secure = location.protocol === "https:" ? "; Secure" : "";
-  document.cookie = `${name}=${value}; path=/; SameSite=Lax; max-age=${maxAgeSeconds}${secure}`;
+  const domain = cookieDomain ? `; domain=${cookieDomain}` : "";
+  document.cookie = `${name}=${value}; path=/; SameSite=Lax; max-age=${maxAgeSeconds}${secure}${domain}`;
+}
+
+/**
+ * Uses `domain` for Reguard's cookies when this page is on it and the browser accepts a cookie
+ * there (it refuses public suffixes): a test cookie is written and read back. Host-only copies of
+ * `_s` and `_sv` from before are removed, so the domain cookies are the ones sent.
+ */
+function useCookieDomain(domain: string | undefined): void {
+  const d = domain?.trim().toLowerCase().replace(/^\./, "");
+  if (!d) return;
+  const host = location.hostname.toLowerCase();
+  if (!(host === d || host.endsWith(`.${d}`))) {
+    console.warn(`[reguard] cookieDomain "${d}" doesn't contain this page's host (${host}): cookies stay on this host`);
+    return;
+  }
+  const secure = location.protocol === "https:" ? "; Secure" : "";
+  document.cookie = `_s_cd=1; path=/; SameSite=Lax; max-age=60${secure}; domain=${d}`;
+  const ok = cookieValue(document.cookie, "_s_cd") === "1";
+  document.cookie = `_s_cd=; path=/; max-age=0${secure}; domain=${d}`;
+  if (!ok) {
+    console.warn(`[reguard] the browser refused cookies for "${d}" (a public suffix?): cookies stay on this host`);
+    return;
+  }
+  for (const name of ["_s", "_sv"]) document.cookie = `${name}=; path=/; max-age=0${secure}`;
+  cookieDomain = d;
+  hooks.cookieDomain = d;
 }
 
 function persistentDeviceId(): string {

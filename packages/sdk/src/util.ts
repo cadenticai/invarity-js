@@ -2,8 +2,10 @@
 
 /** Cross-module callbacks: the transport listens, the probes call. */
 export const hooks: {
-  /** The page's own code made a same-origin API call (fetch or XHR). */
+  /** The page's own code made an API call to the site (same origin, or a sibling host under cookieDomain). */
   apiCall?: () => void;
+  /** The validated parent domain Reguard's cookies are set for (cookieDomain), if any. */
+  cookieDomain?: string;
 } = {};
 
 let pristineToString: (this: unknown) => string = Function.prototype.toString;

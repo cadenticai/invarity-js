@@ -34,7 +34,7 @@ async function listen(handler: (req: IncomingMessage, res: import("node:http").S
 }
 
 describe("verdicts", () => {
-  const reDetect = createReDetect({ site: "shop", siteKey: SITE_KEY, collector: "https://c.example/_s", forward: false });
+  const reDetect = createReDetect({ site: "shop", siteKey: SITE_KEY, collector: "https://c.example/_s", collect: { requests: false } });
   afterEach(() => reDetect.close());
 
   it("verifies the signed cookie and answers flagged() by label and stage", async () => {
@@ -131,7 +131,7 @@ describe("middleware", () => {
 describe("route", () => {
   it("forwards /_s/* to the collector and relays the answer", async () => {
     const f = fakeFetch();
-    const reDetect = createReDetect({ site: "shop", siteKey: SITE_KEY, collector: "https://c.example/_s", fetch: f.fn, forward: false });
+    const reDetect = createReDetect({ site: "shop", siteKey: SITE_KEY, collector: "https://c.example/_s", fetch: f.fn, collect: { requests: false } });
     const handler = reDetect.route();
     const base = await listen((req, res) => void handler(req, res));
     const res = await fetch(`${base}/_s/v1/init`, { method: "POST", headers: { "content-type": "application/json" }, body: '{"v":1}' });
@@ -144,7 +144,7 @@ describe("route", () => {
 
   it("passes on only Reguard's own cookie, never the visitor's cookies or credentials", async () => {
     const f = fakeFetch();
-    const reDetect = createReDetect({ site: "shop", siteKey: SITE_KEY, collector: "https://c.example/_s", fetch: f.fn, forward: false });
+    const reDetect = createReDetect({ site: "shop", siteKey: SITE_KEY, collector: "https://c.example/_s", fetch: f.fn, collect: { requests: false } });
     const handler = reDetect.route();
     const base = await listen((req, res) => void handler(req, res));
     await fetch(`${base}/_s/sdk.js`, { headers: { cookie: "session=secret; _s=abc123; theme=dark", authorization: "Bearer user-token", "user-agent": "Mozilla/5.0 test" } });

@@ -56,3 +56,16 @@ export function sameOriginTarget(input: unknown, base: string): boolean {
     return false;
   }
 }
+
+/** Whether a fetch/XHR target is on `domain` or one of its subdomains (https or http). */
+export function siblingTarget(input: unknown, domain: string): boolean {
+  try {
+    const raw =
+      typeof input === "string" ? input : input instanceof URL ? input.href : typeof (input as { url?: unknown })?.url === "string" ? (input as { url: string }).url : "";
+    if (!raw) return false;
+    const host = new URL(raw, location.href).hostname.toLowerCase();
+    return host === domain || host.endsWith(`.${domain}`);
+  } catch {
+    return false;
+  }
+}

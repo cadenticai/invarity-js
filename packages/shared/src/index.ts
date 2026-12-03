@@ -34,11 +34,15 @@ export interface InitRequest {
   deviceId: string;
   /** The site's data choices (SDK 0.6+), so the collector honours them and reviewers see them. */
   collect?: CollectReport;
+  /** Seconds between verdict refreshes the site asks for (data-fresh, block.require): never sampled out (SDK 0.8+). */
+  fresh?: number;
 }
 
 export interface InitResponse {
   sid: string;
   token: string;
+  /** A signed verdict with no claims for this session (collector 0.8+): the SDK sets it as `_sv` at once. */
+  verdict?: string;
   /** Canary token used for the first-party source-map tripwire (F1). */
   canary: string;
   /** First-party prefix the collector is reachable at on this origin, e.g. "/_s". */
@@ -106,5 +110,7 @@ export * from "./keys.js";
 export * from "./tools.js";
 export * from "./collect.js";
 export * from "./allowance.js";
+export * from "./address.js";
+export * from "./paths.js";
 import type { VerdictClaim } from "./verdict.js";
 import type { CollectReport } from "./collect.js";

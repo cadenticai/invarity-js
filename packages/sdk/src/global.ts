@@ -37,6 +37,7 @@ if (site) {
       prefix: prefixFromScript(script?.src, location.href, d.prefix),
       persistentId: d.persistentId === "true",
       fresh: Number(d.fresh) || undefined,
+      cookieDomain: d.cookieDomain || undefined,
       onVerdict: (v) => window.dispatchEvent(new CustomEvent("re-detect:verdict", { detail: v })),
       // Attribute strings as written; init() checks them and warns once about anything it can't use.
       collect: { pages: d.pages, addresses: d.addresses, behavior: d.behavior, skip: d.skip } as unknown as ReDetectCollect,

@@ -104,7 +104,7 @@ const html = (body = "<!doctype html><html><head><title>Shop</title></head><body
 describe("exports", () => {
   it("is the default export and a named export", () => {
     expect(defaultExport).toBe(reguard);
-    expect(reguard({ key: KEY, forward: false }).site).toBe("shop");
+    expect(reguard({ key: KEY, collect: { requests: false } }).site).toBe("shop");
   });
 });
 
@@ -176,7 +176,7 @@ describe("serving /_s/*", () => {
   });
 
   it("answers 502 when Reguard can't be reached, without touching the app", async () => {
-    const mw = reguard({ key: KEY, collector: "http://127.0.0.1:9", forward: false });
+    const mw = reguard({ key: KEY, collector: "http://127.0.0.1:9", collect: { requests: false } });
     opened.push(mw);
     app = createServer((req, res) => mw(req, res, () => res.end("app")));
     await new Promise<void>((r) => app!.listen(0, "127.0.0.1", r));
@@ -323,18 +323,20 @@ describe("blocking without the browser", () => {
 
   it("blocks the sessions and visitors the collector flags in its reply, with no verdict cookie at all", async () => {
     const sid = "b".repeat(24);
-    const visitor = createHmac("sha256", SECRET).update("visitor:127.0.0.1").digest("base64url").slice(0, 22);
+    const visitor = createHmac("sha256", SECRET).update("visitor:203.0.113.50").digest("base64url").slice(0, 22);
+    const from = { "x-forwarded-for": "203.0.113.50" };
     serverReply = { applied: 1, flagged: { sessions: [{ sid, claims: [claim] }], visitors: [{ visitor, claims: [claim] }] } };
     const base = await serve(app, { block: true, flushIntervalMs: 20 });
-    expect((await fetch(`${base}/api/items`, { headers: { cookie: `_s=${sid}` } })).status).toBe(200); // reported, not yet flagged
+    expect((await fetch(`${base}/api/items`, { headers: { ...from, cookie: `_s=${sid}` } })).status).toBe(200); // reported, not yet flagged
     await until(async () => seen.some((x) => x.url === "/_s/v1/server"));
     await new Promise((r) => setTimeout(r, 50));
-    expect((await fetch(`${base}/api/items`, { headers: { cookie: `_s=${sid}` } })).status).toBe(429);
-    expect((await fetch(`${base}/api/items`)).status).toBe(429); // the same visitor without any cookie
+    expect((await fetch(`${base}/api/items`, { headers: { ...from, cookie: `_s=${sid}` } })).status).toBe(429);
+    expect((await fetch(`${base}/api/items`, { headers: from })).status).toBe(429); // the same visitor without any cookie
+    expect((await fetch(`${base}/api/items`)).status).toBe(200); // your own server (loopback) is never flagged by address
     expect((await fetch(`${base}/_s/sdk.js`)).status).toBe(200); // never /_s/*
     // Someone else behind the same address, with a live clean session of their own: not blocked.
     const neighbour = `_s=${"c".repeat(24)}; _sv=${await signVerdict(SECRET, payload({ sid: "c".repeat(24), claims: [], exp: Date.now() + 10 * 60_000 }))}`;
-    expect((await fetch(`${base}/api/items`, { headers: { cookie: neighbour } })).status).toBe(200);
+    expect((await fetch(`${base}/api/items`, { headers: { ...from, cookie: neighbour } })).status).toBe(200);
     await closeApp();
     const narrow = await serve(app, { block: { labels: ["rea"] }, flushIntervalMs: 20 });
     expect((await fetch(`${narrow}/api/items`, { headers: { cookie: `_s=${sid}` } })).status).toBe(200);
@@ -543,19 +545,10 @@ describe("collect: what Reguard receives", () => {
     expect(events.map((e) => e.url).sort()).toEqual(["/billing/history", "/shop"]);
   });
 
-  it("warns once about a value it can't use, and keeps the default", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      const { base } = await site({ addresses: "never" as never, behavior: "sometimes" as never });
-      expect(await (await fetch(base)).text()).toContain(TAG);
-      const again = reguard({ key: KEY, collector: collectorUrl, forward: false, collect: { addresses: "never" as never } });
-      opened.push(again);
-      const messages = warn.mock.calls.map((c) => String(c[0]));
-      expect(messages.filter((m) => m.includes("collect.addresses"))).toHaveLength(1);
-      expect(messages.filter((m) => m.includes("collect.behavior"))).toHaveLength(1);
-    } finally {
-      warn.mockRestore();
-    }
+  it("refuses a value it can't use at startup, naming the option (no silent fallback)", () => {
+    expect(() => reguard({ key: KEY, collect: { addresses: "never" as never } })).toThrow(/collect\.addresses must be one of "hashed", "off"/);
+    expect(() => reguard({ key: KEY, collect: { behavior: "sometimes" as never } })).toThrow(expect.objectContaining({ name: "ReguardConfigError", option: "collect.behavior", code: "invalid_type" }));
+    expect(() => reguard({ collect: { pages: "hash" as never } })).toThrow(/collect\.pages/); // even without a key
   });
 });
 
@@ -584,7 +577,7 @@ describe("without a key", () => {
     const saved = process.env.REGUARD_KEY;
     process.env.REGUARD_KEY = KEY;
     try {
-      const mw = reguard({ forward: false });
+      const mw = reguard({ collect: { requests: false } });
       opened.push(mw);
       expect(mw.site).toBe("shop");
     } finally {
@@ -616,7 +609,8 @@ describe("pace: faster than a person", () => {
     res.setHeader("content-type", "text/html");
     res.end("<html><head></head><body>page</body></html>");
   };
-  const browser = { "sec-fetch-dest": "document", "sec-fetch-mode": "navigate", accept: "text/html" };
+  const tool = { "x-forwarded-for": "198.51.100.77" };
+  const browser = { ...tool, "sec-fetch-dest": "document", "sec-fetch-mode": "navigate", accept: "text/html" };
   const until = async (ok: () => boolean) => {
     for (let i = 0; i < 40 && !ok(); i++) await new Promise((r) => setTimeout(r, 25));
   };
@@ -624,14 +618,18 @@ describe("pace: faster than a person", () => {
   it("pages: a client that doesn't present as a browser gets a burst, then 429; browsers and search crawlers never do", async () => {
     const base = await serve(app, { block: { pace: { documents: { burst: 3, perSecond: 0.001 } } }, flushIntervalMs: 60_000 });
     const statuses: number[] = [];
-    for (let i = 0; i < 5; i++) statuses.push((await fetch(`${base}/docs/page-${i}`)).status);
+    for (let i = 0; i < 5; i++) statuses.push((await fetch(`${base}/docs/page-${i}`, { headers: tool })).status);
     expect(statuses).toEqual([200, 200, 200, 429, 429]);
-    const paced = await fetch(`${base}/docs/page-9`);
+    const paced = await fetch(`${base}/docs/page-9`, { headers: tool });
     expect(paced.headers.get("retry-after")).toBe("2");
-    expect(await paced.json()).toMatchObject({ error: expect.stringContaining("Slow down") });
+    expect(await paced.json()).toMatchObject({ error: expect.stringContaining("Slow down"), code: "reguard.pace" });
+    // JSON and server-side calls aren't pages: an API at a page-like path never uses up the burst.
+    for (let i = 0; i < 6; i++) expect((await fetch(`${base}/api/v-${i}`, { headers: { "x-forwarded-for": "198.51.100.78" } })).status).toBe(200);
+    // Your own servers (no public address) are never paced.
+    for (let i = 0; i < 6; i++) expect((await fetch(`${base}/docs/ssr-${i}`)).status).toBe(200);
     // The same address in a browser (an office or carrier address shared with the tool): never paced.
     for (let i = 0; i < 6; i++) expect((await fetch(`${base}/docs/b-${i}`, { headers: browser })).status).toBe(200);
-    for (let i = 0; i < 6; i++) expect((await fetch(`${base}/docs/g-${i}`, { headers: { "user-agent": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)" } })).status).toBe(200);
+    for (let i = 0; i < 6; i++) expect((await fetch(`${base}/docs/g-${i}`, { headers: { ...tool, "user-agent": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)" } })).status).toBe(200);
     // Reguard hears about it at once, without waiting for the (here: one-minute) flush tick.
     await until(() => seen.some((x) => x.url === "/_s/v1/server" && x.body.includes('"pace":"document"')));
     const batch = seen.find((x) => x.url === "/_s/v1/server" && x.body.includes('"pace":"document"'));
@@ -643,11 +641,11 @@ describe("pace: faster than a person", () => {
     const base = await serve(app, { block: { pace: { notFound: { burst: 2, perSecond: 0.001 } } } });
     for (let i = 0; i < 4; i++) expect((await fetch(`${base}/missing/b-${i}`, { headers: browser })).status).toBe(404);
     expect((await fetch(`${base}/docs/ok`, { headers: browser })).status).toBe(200);
-    expect((await fetch(`${base}/missing/a`)).status).toBe(404);
-    expect((await fetch(`${base}/missing/b`)).status).toBe(404);
-    expect((await fetch(`${base}/missing/c`)).status).toBe(404); // the third miss runs the bucket out
+    expect((await fetch(`${base}/missing/a`, { headers: tool })).status).toBe(404);
+    expect((await fetch(`${base}/missing/b`, { headers: tool })).status).toBe(404);
+    expect((await fetch(`${base}/missing/c`, { headers: tool })).status).toBe(404); // the third miss runs the bucket out
     await new Promise((r) => setTimeout(r, 20));
-    expect((await fetch(`${base}/docs/ok`)).status).toBe(429); // cooling down, whatever it asks for
+    expect((await fetch(`${base}/docs/ok`, { headers: tool })).status).toBe(429); // cooling down, whatever it asks for
     expect((await fetch(`${base}/docs/ok`, { headers: browser })).status).toBe(200); // a browser at the same address isn't
   });
 
@@ -655,16 +653,16 @@ describe("pace: faster than a person", () => {
     const base = await serve(app, { block: { require: ["/api/*"], pace: { api: { burst: 3, perSecond: 0.001 } } } });
     const fresh = `_s=${"a".repeat(24)}; _sv=${await signVerdict(SECRET, payload({ claims: [], exp: Date.now() + 10 * 60_000 }))}`;
     const statuses: number[] = [];
-    for (let i = 0; i < 5; i++) statuses.push((await fetch(`${base}/api/items/${i}`, { headers: { cookie: fresh, "sec-fetch-dest": "empty" } })).status);
+    for (let i = 0; i < 5; i++) statuses.push((await fetch(`${base}/api/items/${i}`, { headers: { ...tool, cookie: fresh, "sec-fetch-dest": "empty" } })).status);
     expect(statuses).toEqual([200, 200, 200, 429, 429]);
     const other = `_s=${"d".repeat(24)}; _sv=${await signVerdict(SECRET, payload({ sid: "d".repeat(24), claims: [], exp: Date.now() + 10 * 60_000 }))}`;
-    expect((await fetch(`${base}/api/items/1`, { headers: { cookie: other, "sec-fetch-dest": "empty" } })).status).toBe(200); // another page has its own
+    expect((await fetch(`${base}/api/items/1`, { headers: { ...tool, cookie: other, "sec-fetch-dest": "empty" } })).status).toBe(200); // another page has its own
     expect((await fetch(`${base}/docs/x`, { headers: browser })).status).toBe(200); // pages aren't API calls
   });
 
   it("off with pace: false; the default is generous enough for an SPA's burst on load", async () => {
     const off = await serve(app, { block: { pace: false } });
-    for (let i = 0; i < 40; i++) expect((await fetch(`${off}/docs/p-${i}`)).status).toBe(200);
+    for (let i = 0; i < 40; i++) expect((await fetch(`${off}/docs/p-${i}`, { headers: tool })).status).toBe(200);
     await closeApp();
     const base = await serve(app, { block: { require: ["/api/*"] } });
     const fresh = `_s=${"a".repeat(24)}; _sv=${await signVerdict(SECRET, payload({ claims: [], exp: Date.now() + 10 * 60_000 }))}`;

@@ -22,10 +22,14 @@ npm install reguard
 ```
 
 ```js
-import reguard from "reguard";
+import reguard from "reguard";            // or: const { reguard } = require("reguard")
 
-app.use(reguard()); // reads REGUARD_KEY from the environment
+app.use(reguard({ block: { dryRun: true } })); // reads REGUARD_KEY; dry run first, then block: true
 ```
+
+Next.js helpers are in `reguard/next`, Hono/Bun/Deno/Workers in `reguard/fetch`, Fastify in
+`reguard/fastify`, and test helpers (`verdictCookie`) in `reguard/testing`. Python and Go have
+their own packages: `pip install reguard`, `go get reguard.site/reguard`.
 
 No server of your own? One tag in your pages' `<head>`:
 
@@ -70,17 +74,17 @@ tool versions in `package-lock.json`. The build is byte-for-byte reproducible, s
 that the file your visitors load is this code. From a clone of this repository:
 
 ```bash
-git checkout v0.7.1             # the latest release (browser script 0.7.0)
+git checkout v0.8.0             # the latest release (browser script 0.8.0)
 npm ci
 npm run build -w packages/sdk
-npm run verify:served -- 0.7.0  # fetches the served file and compares SHA-256
+npm run verify:served -- 0.8.0  # fetches the served file and compares SHA-256
 ```
 
 Or by hand:
 
 ```bash
 shasum -a 256 packages/sdk/dist/re-detect.js
-curl -s https://api.reguard.site/_s/sdk/0.7.0.js | shasum -a 256
+curl -s https://api.reguard.site/_s/sdk/0.8.0.js | shasum -a 256
 ```
 
 The two hashes are the same. `/_s/sdk.js`, on api.reguard.site or on your own domain through
