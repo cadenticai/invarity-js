@@ -37,8 +37,8 @@ No server of your own? One tag in your pages' `<head>`:
 <script async src="https://api.reguard.site/_s/sdk.js" data-site="YOUR_SITE_ID"></script>
 ```
 
-Get a site key at https://reguard.site/app/. The full guide (Next.js, verdicts, blocking, and
-choosing what Reguard receives) is at https://reguard.site/docs/.
+Get a site key at https://reguard.site/app/. The full guide (Next.js, verdicts, blocking, alerts
+and webhooks, the Visitors API, and choosing what Reguard receives) is at https://reguard.site/docs/.
 
 ## What is open, and what is hosted
 
@@ -50,9 +50,8 @@ sends), and build both yourself.
 combinations of signals add up to a reverse-engineering attempt, and they change without a
 release. Code that reads this repository learns what is measured, not how Reguard decides.
 
-The browser script also carries a few references that never run (honeytoken endpoints under
-`/_s/`, chunks nothing loads) for tools that mine script text, and Reguard serves the script's
-source map with decoy sources. Both are here in plain sight; neither changes anything for visitors.
+The browser script also carries a few decoys for tools that mine script text instead of running
+it. They never run, and they change nothing for visitors.
 
 ## Build from source
 
