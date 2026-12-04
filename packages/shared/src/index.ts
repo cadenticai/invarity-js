@@ -22,6 +22,11 @@ export interface InitRequest {
   site: string;
   /** This browser's previous session id (the `_s` cookie), for linking reloads when the cookie can't travel (cross-origin script). */
   prev?: string;
+  /**
+   * The session this tab's previous page load started (sessionStorage `_s_tab`, script 0.9.3+): page
+   * loads in one tab stay one investigation when the `_s` cookie is cleared or blocked between them.
+   */
+  tab?: string;
   /** SDK version (packages/sdk/package.json). */
   sdk?: string;
   /** Verification-run id from the `lab_run` query parameter; the hosted collector ignores it. */

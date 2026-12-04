@@ -2,24 +2,24 @@
  * reguard/next: Reguard for Next.js. Runtime-neutral (no node: imports), so it also runs in
  * middleware and on the edge runtime. Built on reguard/fetch.
  *
- *   // next.config.js
- *   import { withReguard } from "reguard/next";
- *   export default withReguard({ ...yourConfig });
+ *   // middleware.ts (proxy.ts on Next 16): serves /_s/* (the script and its reports) from Reguard,
+ *   // first-party, and answers flagged visitors with { block: true }
+ *   export const middleware = reguardMiddleware();
  *
  *   // app/layout.tsx (App Router), or pages/_document.tsx (Pages Router)
  *   import Script from "next/script";
  *   import { reguardScriptProps } from "reguard/next";
  *   <Script {...reguardScriptProps()} />
  *
+ *   // next.config.js: the site id for pages rendered where REGUARD_KEY isn't (build, browser)
+ *   export default withReguard({ ...yourConfig });
+ *
  *   // anywhere on the server: route handler, server action, middleware
  *   const verdict = await reguardVerdict(request);
- *
- *   // middleware.ts (proxy.ts on Next 16): answer flagged visitors, like reguard({ block: true })
- *   export const middleware = reguardMiddleware({ block: true });
  */
 import { type CollectOptions, collectAttributes, parseSiteKey, resolveCollect } from "@re-detect/shared";
 import { checkBlock, checkCollect, checkCookieDomain, type ClientIpOption, type LoggerLike, ReguardConfigError } from "./config.js";
-import { collectorBase, envValue, isReguardPath, readVerdictFrom, type Verdict } from "./core.js";
+import { envValue, isReguardPath, readVerdictFrom, type Verdict } from "./core.js";
 import { type FetchBlockOptions, reguardFetch } from "./fetch.js";
 
 export type { Decision, Verdict, VerdictSource } from "./core.js";
@@ -38,39 +38,27 @@ export {
 } from "./api.js";
 export type { AddressesMode, CollectOptions, Label, PagesMode, Stage, VerdictClaim } from "@re-detect/shared";
 
-interface Rewrite {
-  source: string;
-  destination: string;
-  basePath?: false;
-}
-interface RewriteGroups {
-  beforeFiles?: Rewrite[];
-  afterFiles?: Rewrite[];
-  fallback?: Rewrite[];
-}
-type Rewrites = Rewrite[] | RewriteGroups;
-type ConfigObject = { rewrites?: () => Rewrites | Promise<Rewrites>; env?: Record<string, string> } & Record<string, unknown>;
+type ConfigObject = { env?: Record<string, string> } & Record<string, unknown>;
+
+const SITE_ID = /^[\w.-]{1,64}$/;
 
 /**
- * Adds the rewrite that serves /_s/* from Reguard, first-party, ahead of your own routes, and makes
- * the site id (public: it is in the script tag anyway) available to browser code as
- * NEXT_PUBLIC_REGUARD_SITE, so `reguardScriptProps()` works in components that also render in the
- * browser. Keeps your rewrites in whichever shape they come and takes a config object or function.
+ * Makes the site id (public: it is in the script tag anyway) available as NEXT_PUBLIC_REGUARD_SITE,
+ * so `reguardScriptProps()` works in pages rendered where REGUARD_KEY isn't: prerendered at build
+ * time, or in components that also render in the browser. The id comes from `site`, else from
+ * REGUARD_KEY when the build has it. Takes a config object or function.
+ *
+ * Earlier releases also routed /_s/* here with a rewrite; reguardMiddleware() serves it now, so the
+ * visitor's sign-in cookies and headers stay on your server and the collector address is read at
+ * run time.
  */
-export function withReguard<T extends object>(config: T, options: { collector?: string; key?: string } = {}): T {
-  // basePath: false so /_s/* is matched at the root, where the script tag points, even with a basePath.
-  const rule: Rewrite = { source: "/_s/:path*", destination: `${collectorBase(options.collector ?? envValue("REGUARD_COLLECTOR"))}/_s/:path*`, basePath: false };
-  const site = parseSiteKey((options.key ?? envValue("REGUARD_KEY"))?.trim())?.site;
-  const apply = (cfg: ConfigObject): ConfigObject => ({
-    ...cfg,
-    ...(site ? { env: { ...(cfg.env ?? {}), NEXT_PUBLIC_REGUARD_SITE: site } } : {}),
-    async rewrites(): Promise<RewriteGroups> {
-      const mine = cfg.rewrites ? await cfg.rewrites() : undefined;
-      if (!mine) return { beforeFiles: [rule], afterFiles: [], fallback: [] };
-      if (Array.isArray(mine)) return { beforeFiles: [rule], afterFiles: mine, fallback: [] };
-      return { ...mine, beforeFiles: [rule, ...(mine.beforeFiles ?? [])] };
-    },
-  });
+export function withReguard<T extends object>(config: T, options: { key?: string; site?: string } = {}): T {
+  if ((options as Record<string, unknown>).collector !== undefined)
+    throw new ReguardConfigError("collector", "removed_option", "was removed from withReguard: reguardMiddleware() serves /_s/* and reads REGUARD_COLLECTOR at run time");
+  if (options.site !== undefined && (typeof options.site !== "string" || !SITE_ID.test(options.site)))
+    throw new ReguardConfigError("site", "invalid_value", "must be your site id (on your dashboard), e.g. \"shop-example-com\"");
+  const site = options.site ?? parseSiteKey((options.key ?? envValue("REGUARD_KEY"))?.trim())?.site;
+  const apply = (cfg: ConfigObject): ConfigObject => (site ? { ...cfg, env: { ...(cfg.env ?? {}), NEXT_PUBLIC_REGUARD_SITE: site } } : cfg);
   if (typeof config === "function") {
     const fn = config as unknown as (...args: unknown[]) => ConfigObject | Promise<ConfigObject>;
     return (async (...args: unknown[]) => apply(await fn(...args))) as unknown as T;
@@ -116,7 +104,10 @@ export function reguardScriptProps(options: { key?: string; collect?: Omit<Colle
   const site = parseSiteKey((options.key ?? envValue("REGUARD_KEY"))?.trim())?.site ?? publicSite();
   if (!site && !warned) {
     warned = true;
-    console.warn("[reguard] REGUARD_KEY is not set (and withReguard didn't provide NEXT_PUBLIC_REGUARD_SITE): the script will load but not start.");
+    console.warn(
+      "[reguard] No site id for the script tag: REGUARD_KEY isn't set here and NEXT_PUBLIC_REGUARD_SITE isn't either, so the script won't start on this page. " +
+        "For pages rendered at build time, set NEXT_PUBLIC_REGUARD_SITE to your site id (it's public; your dashboard shows it), or pass it to withReguard({ ... }, { site }).",
+    );
   }
   // Mistakes throw while developing; in production a render never fails over them (one warning, defaults).
   const production = envValue("NODE_ENV") === "production";
@@ -137,28 +128,48 @@ export interface ReguardMiddlewareOptions {
   block?: boolean | FetchBlockOptions;
   key?: string;
   previousKey?: string;
+  /** Where /_s/* goes (default https://api.reguard.site, or REGUARD_COLLECTOR), read at run time. */
+  collector?: string;
+  /** What Reguard receives from your server: `requests: false` sends nothing but the script's traffic. */
+  collect?: CollectOptions;
+  /** Paths Reguard leaves alone entirely (health checks, webhooks). */
+  ignore?: string[];
   sourceMaps?: "deny" | "allow";
   clientIp?: ClientIpOption<Request>;
+  timeoutMs?: number;
   debug?: boolean;
   logger?: LoggerLike | false;
 }
 
+const MIDDLEWARE_OPTIONS = ["block", "key", "previousKey", "collector", "collect", "ignore", "sourceMaps", "clientIp", "timeoutMs", "debug", "logger"];
+
 /**
- * Next.js middleware (edge or Node runtime) that answers blocked visitors itself, like
- * `reguard({ block: true })` in Express: Reguard's default answer (or `block.respond`'s), with
- * `block.dryRun`, `block.allow` and `block.onBlock` as there. With `block` it also paces pages for
- * clients that don't present as a browser (each instance counts on its own) and denies source maps
- * (keep `*.map` in your matcher for that). Everyone else gets `undefined`, so Next carries on.
+ * Next.js middleware (edge or Node runtime). It serves /_s/* (the script and its reports) from
+ * Reguard, first-party: the visitor's cookies other than Reguard's own, Authorization, the full
+ * referrer and address or location headers stay on your server, and the visitor's address goes as a
+ * keyed hash. Keep /_s/:path* in your matcher.
+ *
+ * With `block` it answers blocked visitors itself, like `reguard({ block: true })` in Express:
+ * Reguard's default answer (or `block.respond`'s), with `block.dryRun`, `block.allow` and
+ * `block.onBlock` as there. It also paces pages for clients that don't present as a browser (each
+ * instance counts on its own) and denies source maps (keep `*.map` in your matcher for that).
  * `block.require` needs reguard() in a Node server and is refused here.
+ *
+ * Middleware never sees your response, so it reports what it can without one: what Reguard decided
+ * (blocks, and what a dry run would have blocked, which the dashboard counts) and requests from
+ * clients that don't present as a browser. Everyone else gets `undefined`, so Next carries on.
  */
-export function reguardMiddleware(options: ReguardMiddlewareOptions = {}): (request: Request) => Promise<Response | undefined> {
+export function reguardMiddleware(options: ReguardMiddlewareOptions = {}): (request: Request, event?: { waitUntil?(p: Promise<unknown>): void }) => Promise<Response | undefined> {
   for (const k of Object.keys(options))
-    if (!["block", "key", "previousKey", "sourceMaps", "clientIp", "debug", "logger"].includes(k) && (options as Record<string, unknown>)[k] !== undefined)
+    if (!MIDDLEWARE_OPTIONS.includes(k) && (options as Record<string, unknown>)[k] !== undefined)
       throw new ReguardConfigError(k, "unknown_option", "isn't an option of reguardMiddleware");
   checkBlock(options.block, "block", "fetch");
-  const rg = reguardFetch({ ...options, collect: { requests: false } });
-  return async (request) => {
-    if (isReguardPath(new URL(request.url).pathname)) return undefined; // served by withReguard's rewrite
-    return rg.handle(request);
+  const rg = reguardFetch(options);
+  return async (request, event) => {
+    const ctx = typeof event?.waitUntil === "function" ? { waitUntil: event.waitUntil.bind(event) } : undefined;
+    const answered = await rg.handle(request, ctx);
+    if (isReguardPath(new URL(request.url).pathname)) return answered; // the script and its reports
+    rg.record(request, answered ?? null, ctx);
+    return answered;
   };
 }

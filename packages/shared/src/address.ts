@@ -10,12 +10,15 @@
  *      `trust proxy`, Fastify with `trustProxy`);
  *   2. the host's own client header when the host is known from the environment (Fly, Vercel,
  *      Railway, Netlify, App Engine, Cloudflare Workers);
- *   3. `cf-connecting-ip` when the connection comes from Cloudflare's published ranges;
- *   4. the X-Forwarded-For chain read right to left from the connecting peer, skipping private,
- *      loopback and shared-network addresses (load balancers and proxies inside your network): the
- *      first public address is the visitor.
- * When no public address appears at all, the request came from your own network (server-side
- * rendering, health checks, internal services): it is marked internal and never paced.
+ *   3. the chain [...X-Forwarded-For, connecting peer] read right to left. Each hop is skipped when it
+ *      is one of yours (private, loopback, shared-network: load balancers, proxies, the cluster) or
+ *      CloudFront's (its origin-facing ranges; CloudFront appends the address it saw, so the next entry
+ *      left is that). A Cloudflare address ends the walk at `cf-connecting-ip`, which Cloudflare sets
+ *      itself. The first other address is the visitor.
+ * Without a connecting peer (Next.js middleware, fetch runtimes) the walk starts at the right end of
+ * X-Forwarded-For, which the nearest proxy wrote. When no public address appears at all, the request
+ * came from your own network (server-side rendering, health checks, internal services): it is marked
+ * internal and never paced.
  */
 
 export type ClientIpMode = "auto" | "socket" | { header: string } | { proxies: readonly string[] } | { hops: number };
@@ -67,6 +70,33 @@ export const CLOUDFLARE_RANGES: readonly string[] = [
   "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
   "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
 ];
+
+/**
+ * CloudFront's origin-facing ranges (AWS's published ip-ranges.json, service CLOUDFRONT_ORIGIN_FACING;
+ * checked 2026-12-04): the addresses CloudFront connects to origins from. Only CloudFront uses them.
+ */
+export const CLOUDFRONT_RANGES: readonly string[] = [
+  "13.124.199.0/24", "130.176.0.0/18", "130.176.128.0/21", "130.176.136.0/23", "130.176.140.0/22", "130.176.144.0/20", "130.176.160.0/19", "130.176.192.0/19",
+  "130.176.64.0/21", "130.176.72.0/22", "130.176.76.0/24", "130.176.78.0/23", "130.176.80.0/22", "130.176.86.0/23", "130.176.88.0/21", "130.176.96.0/19",
+  "15.158.0.0/16", "18.68.0.0/16", "204.246.166.0/24", "205.251.218.0/24", "24.110.128.0/17", "3.172.0.0/18", "3.172.64.0/18", "3.29.57.0/26",
+  "51.72.40.128/28", "51.72.40.144/28", "51.72.96.0/23", "51.74.20.0/24", "51.74.21.0/24", "51.74.22.0/24", "52.46.0.0/18", "52.82.128.0/23",
+  "52.82.134.0/23", "54.182.128.0/20", "54.182.144.0/21", "54.182.154.0/23", "54.182.156.0/22", "54.182.160.0/21", "54.182.172.0/22", "54.182.176.0/21",
+  "54.182.184.0/22", "54.182.188.0/23", "54.182.224.0/21", "54.182.240.0/21", "54.182.248.0/22", "54.239.134.0/23", "54.239.170.0/23", "54.239.204.0/22",
+  "54.239.208.0/21", "64.252.128.0/18", "64.252.64.0/18", "70.132.0.0/18",
+  "2001:3fc6:4::/48", "2001:3fc6:5::/48", "2406:da10:847f:a100::/56", "2406:da11:438:2300::/56", "2406:da12:4b:c200::/56", "2406:da12:8b2e:9c00::/56",
+  "2406:da14:17bd:2f00::/56", "2406:da14:80bb:ea00::/56", "2406:da16:c01:c200::/56", "2406:da18:9fa:1b00::/56", "2406:da19:e19:4a00::/56", "2406:da1a:6df:6c00::/56",
+  "2406:da1b:e7c:ad00::/56", "2406:da1c:787:2b00::/56", "2406:da1c:8d8c:4600::/56", "2406:da1e:705:1600::/56", "2406:da1f:396:9100::/56", "2600:1f11:e79:a800::/56",
+  "2600:1f13:417:4d00::/56", "2600:1f16:1923:3000::/56", "2600:1f17:4356:f100::/56", "2600:1f18:7530:7200::/56", "2600:1f1a:4568:b500::/56", "2600:1f1c:da:600::/56",
+  "2600:1f1e:a7:2300::/56", "2600:9000:1000::/36", "2600:9000:5200::/40", "2600:9000:6000::/36", "2a05:d011:531:1800::/56", "2a05:d012:581:b400::/56",
+  "2a05:d014:1362:b000::/56", "2a05:d016:9ed:de00::/56", "2a05:d018:1a3a:2d00::/56", "2a05:d019:80b:e300::/56", "2a05:d01a:8a9:be00::/56", "2a05:d01c:343:c300::/56",
+  "2a05:d025:e59:fb00::/56",
+];
+
+/**
+ * Headers whose value is always "address:port", so the last ":port" is cut even from an IPv6 address
+ * written without brackets (CloudFront-Viewer-Address: "2001:db8::1:443" is 2001:db8::1, port 443).
+ */
+export const PORT_SUFFIXED_HEADERS: readonly string[] = ["cloudfront-viewer-address"];
 
 /** Addresses that are never a visitor's: unspecified, private, shared (carrier-grade NAT), loopback, link-local. */
 export const NON_PUBLIC_RANGES: readonly string[] = [
@@ -217,8 +247,10 @@ function inCidr(c: Cidr, b: Uint8Array): boolean {
 }
 
 const compile = (list: readonly string[]) => list.map(parseCidr).filter((c): c is Cidr => c !== null);
-const NON_PUBLIC = compile(NON_PUBLIC_RANGES);
-const CLOUDFLARE = compile(CLOUDFLARE_RANGES);
+// Compiled on first use, not at import: the browser script shares this package and never resolves
+// addresses, so its bundle drops these tables entirely.
+let compiled: { nonPublic: readonly Cidr[]; cloudflare: readonly Cidr[]; cloudfront: readonly Cidr[] } | undefined;
+const tables = () => (compiled ??= { nonPublic: compile(NON_PUBLIC_RANGES), cloudflare: compile(CLOUDFLARE_RANGES), cloudfront: compile(CLOUDFRONT_RANGES) });
 
 /** Whether an address (any text form) belongs to one of the ranges. */
 export function ipInRanges(address: string, ranges: readonly string[] | readonly Cidr[]): boolean {
@@ -231,40 +263,61 @@ export function ipInRanges(address: string, ranges: readonly string[] | readonly
 /** A visitor's address could be this one: not private, shared, loopback, link-local or unspecified. */
 export function isPublicIp(address: string): boolean {
   const b = parseIp(address);
-  return !!b && !NON_PUBLIC.some((c) => inCidr(c, b));
+  return !!b && !tables().nonPublic.some((c) => inCidr(c, b));
 }
 
 // ---------------------------------------------------------------------------------------------
 // Resolution
 // ---------------------------------------------------------------------------------------------
 
-/** X-Forwarded-For entries (the last MAX_FORWARDED, as sent; may hold junk), then the peer. */
-function chainOf(req: AddressRequest): string[] {
-  const xff = req.header("x-forwarded-for") ?? "";
-  const entries = xff
+/** The addresses in X-Forwarded-For, normalized, junk dropped; at most the last MAX_FORWARDED entries. */
+function forwardedOf(req: AddressRequest): string[] {
+  return (req.header("x-forwarded-for") ?? "")
     .split(",")
-    .map((s) => s.trim())
+    .map((t) => t.trim())
     .filter(Boolean)
-    .slice(-MAX_FORWARDED);
-  return [...entries, req.peer];
+    .slice(-MAX_FORWARDED)
+    .map((t) => normalizeIp(t))
+    .filter((x): x is string => !!x);
 }
 
 const result = (address: string, via: string): ResolvedAddress => ({ address, internal: !isPublicIp(address), via });
 
-/** Right to left from the peer, skipping trusted hops; the first other address is the visitor. */
-function walk(req: AddressRequest, trusted: readonly Cidr[], via: string): ResolvedAddress {
-  const chain = chainOf(req);
-  let last = "";
+/**
+ * Right to left through [...X-Forwarded-For, peer], skipping your own hops (and, under "auto",
+ * CloudFront's); a Cloudflare hop answers with cf-connecting-ip. The first other address is the visitor.
+ */
+function walk(req: AddressRequest, trusted: readonly Cidr[], via: string, cdns: boolean): ResolvedAddress {
+  const peer = normalizeIp(req.peer);
+  const chain = [...forwardedOf(req), ...(peer ? [peer] : [])];
+  let edge = "";
   for (let i = chain.length - 1; i >= 0; i--) {
-    const ip = normalizeIp(chain[i]);
-    if (!ip) continue;
-    last ||= ip;
+    const ip = chain[i]!;
     const b = parseIp(ip)!;
-    if (NON_PUBLIC.some((c) => inCidr(c, b)) || trusted.some((c) => inCidr(c, b))) continue;
-    return { address: ip, internal: false, via: i === chain.length - 1 ? "socket" : via };
+    const { nonPublic, cloudflare, cloudfront } = tables();
+    if (nonPublic.some((c) => inCidr(c, b)) || trusted.some((c) => inCidr(c, b))) continue;
+    if (cdns && cloudfront.some((c) => inCidr(c, b))) {
+      edge = ip;
+      continue;
+    }
+    if (cdns && cloudflare.some((c) => inCidr(c, b))) {
+      const client = normalizeIp(req.header("cf-connecting-ip"));
+      return client ? result(client, "cloudflare") : { address: ip, internal: false, via };
+    }
+    return { address: ip, internal: false, via: peer && i === chain.length - 1 ? "socket" : via };
   }
+  // Only a CDN's address: public, so not one of yours.
+  if (edge) return { address: edge, internal: false, via };
   // Nothing public: one of your own machines. Keyed by the nearest address (normally the peer).
-  return { address: last, internal: true, via: "socket" };
+  return { address: chain[chain.length - 1] ?? "", internal: true, via: "socket" };
+}
+
+/** The address in a client-address header (the first, if it holds a list); ports cut as the header writes them. */
+function headerAddress(req: AddressRequest, name: string): string | null {
+  const first = req.header(name)?.split(",")[0]?.trim();
+  if (!first) return null;
+  if (PORT_SUFFIXED_HEADERS.includes(name) && !first.startsWith("[")) return normalizeIp(first.replace(/:\d{1,5}$/, ""));
+  return normalizeIp(first);
 }
 
 /**
@@ -275,32 +328,27 @@ export function resolveClientAddress(req: AddressRequest, mode: ClientIpMode = "
   const peer = normalizeIp(req.peer) ?? "";
   if (mode === "socket") return result(peer, "socket");
   if (typeof mode === "object" && "header" in mode) {
-    const first = req.header(mode.header.toLowerCase())?.split(",")[0];
-    const ip = normalizeIp(first);
+    const ip = headerAddress(req, mode.header.toLowerCase());
     return ip ? result(ip, "header") : result(peer, "socket");
   }
   if (typeof mode === "object" && "hops" in mode) {
-    const chain = chainOf(req)
-      .map((t) => normalizeIp(t))
-      .filter((x): x is string => !!x);
-    if (!chain.length) return result("", "socket");
-    const at = Math.max(0, chain.length - 1 - mode.hops);
-    return result(chain[at]!, at === chain.length - 1 ? "socket" : "hops");
+    // Each of your `hops` proxies appends one entry, so the visitor is the hops-th from the right,
+    // counted in X-Forwarded-For alone: the same with or without a connecting peer. A request that
+    // came around some of them carries fewer entries; the leftmost is then the nearest to the visitor.
+    const xff = forwardedOf(req);
+    if (!xff.length) return result(peer, "socket");
+    return result(xff[Math.max(0, xff.length - mode.hops)]!, "hops");
   }
-  if (typeof mode === "object" && "proxies" in mode) return walk(req, compile(mode.proxies), "proxies");
+  if (typeof mode === "object" && "proxies" in mode) return walk(req, compile(mode.proxies), "proxies", false);
 
   // auto
   const framework = normalizeIp(req.framework);
   if (framework) return result(framework, "framework");
   if (platform) {
-    const ip = normalizeIp(req.header(PLATFORM_HEADERS[platform])?.split(",")[0]);
+    const ip = headerAddress(req, PLATFORM_HEADERS[platform]);
     if (ip) return result(ip, `platform:${platform}`);
   }
-  if (peer && ipInRanges(peer, CLOUDFLARE)) {
-    const ip = normalizeIp(req.header("cf-connecting-ip"));
-    if (ip) return result(ip, "cloudflare");
-  }
-  return walk(req, [], "forwarded");
+  return walk(req, [], "forwarded", true);
 }
 
 /** Whether `value` is a valid clientIp mode (for config validation). Functions are checked by the caller. */

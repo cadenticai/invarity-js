@@ -25,10 +25,18 @@ import { isCrossOrigin } from "./prefix.js";
 import { Recorder } from "./recorder.js";
 import { hooks, idle, initPristineRealm, randomId, safe } from "./util.js";
 import { deviceKey } from "./device.js";
+import { type NoticeMode, noticeMode, noticeText, showNotice } from "./notice.js";
 
 export interface ReDetectOptions {
   /** The site's public id (from your Reguard dashboard). */
   site: string;
+  /**
+   * A notice to automated agents, in the page as visually hidden text and in the console: "all"
+   * (every page, hidden from screen readers) or "flagged" (once Reguard flags the visit). Off by default.
+   */
+  notice?: NoticeMode;
+  /** The notice's text (default: a short Terms of Service notice). */
+  noticeText?: string;
   /**
    * Where Reguard answers: a first-party path routed to it on this origin (default "/_s"), or its
    * full URL ("https://api.reguard.site/_s") to talk to it cross-origin.
@@ -96,6 +104,8 @@ export async function init(opts: ReDetectOptions): Promise<void> {
   const g = globalThis as unknown as Record<symbol, boolean>;
   if (g[STARTED] || typeof window === "undefined" || !opts?.site) return;
   g[STARTED] = true;
+  // A site policy, not monitoring: shown whether or not this visit reports (sampling, pauses).
+  if (noticeMode(opts.notice) === "all") safe(() => showNotice(noticeText(opts.noticeText), "all"));
   try {
     await start(opts);
   } catch {
@@ -178,6 +188,12 @@ async function start(opts: ReDetectOptions): Promise<void> {
       if (prev) initReq.prev = prev;
     });
   }
+  // The tab remembers its last session too (until it closes), so its page loads stay one visit when
+  // the cookie is cleared or blocked between them: the cookie wins whenever it's there.
+  safe(() => {
+    const tab = sessionStorage.getItem(TAB_KEY);
+    if (tab && /^[a-f0-9]{24}$/.test(tab)) initReq.tab = tab;
+  });
   let session: InitResponse;
   try {
     const res = await nativeFetch(`${prefix}/v1/init`, jsonPost(initReq, cross));
@@ -196,6 +212,7 @@ async function start(opts: ReDetectOptions): Promise<void> {
   // First-party session cookie: lets the collector attribute this tab's requests (documents, APIs,
   // assets) to the session and link reloads into one investigation. Security purpose only.
   safe(() => setCookie("_s", session.sid, 1800));
+  safe(() => sessionStorage.setItem(TAB_KEY, session.sid));
   // A verdict from the start (no claims yet), so the site's server can tell a live page from a
   // client that never ran one before the first report (collector 0.8+).
   let verdictAt = -Infinity;
@@ -276,6 +293,7 @@ async function start(opts: ReDetectOptions): Promise<void> {
         lastOutcome = verdict.outcome;
         safe(() => opts.onVerdict?.(verdict));
       }
+      if (noticeMode(opts.notice) === "flagged" && verdict.claims?.length) safe(() => showNotice(noticeText(opts.noticeText), "flagged"));
     } catch {
       /* the next report resends the cumulative signals */
     }
@@ -328,6 +346,7 @@ async function start(opts: ReDetectOptions): Promise<void> {
 }
 
 const TEXT = "text/plain;charset=UTF-8";
+const TAB_KEY = "_s_tab";
 
 /**
  * Same-origin: JSON with this origin's cookies (the `_s` session cookie links reloads). Cross-origin:

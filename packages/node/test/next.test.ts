@@ -1,51 +1,61 @@
-// reguard/next: rewrites merged in every shape Next allows, edge-safe verdicts, script props.
+// reguard/next: the middleware serves /_s/* and reports its decisions, edge-safe verdicts, script props.
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { formatSiteKey, signVerdict } from "@re-detect/shared";
-import { describe, expect, it, vi } from "vitest";
-import { reguardMiddleware, reguardScriptProps, reguardVerdict, withReguard } from "../src/next.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ReguardConfigError, reguardMiddleware, reguardScriptProps, reguardVerdict, withReguard } from "../src/next.js";
 
 const SECRET = "next-secret_xyz";
 const KEY = formatSiteKey("shop", 2, SECRET);
-const RULE = { source: "/_s/:path*", destination: "https://api.reguard.site/_s/:path*", basePath: false };
-type Groups = { beforeFiles: unknown[]; afterFiles: unknown[]; fallback: unknown[] };
-const rewritesOf = async (cfg: unknown) => ((await (cfg as { rewrites: () => Promise<Groups> }).rewrites()) as Groups);
+
+// Every test talks to a fake collector: nothing here reaches the network.
+type Call = { url: string; method: string; headers: Headers; body: string };
+let calls: Call[] = [];
+let answer: (url: string) => Response = () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+beforeEach(() => {
+  calls = [];
+  vi.stubGlobal("fetch", async (input: string | URL | Request, init: RequestInit = {}) => {
+    const url = String(input);
+    calls.push({ url, method: init.method ?? "GET", headers: new Headers(init.headers), body: typeof init.body === "string" ? init.body : "" });
+    return answer(url);
+  });
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  answer = () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+});
+const summaries = () => calls.filter((c) => c.url.endsWith("/_s/v1/server")).flatMap((c) => (JSON.parse(c.body) as { events: Array<Record<string, unknown>> }).events);
+/** Next's NextFetchEvent: what the middleware hands to waitUntil, awaited. */
+const nextEvent = () => {
+  const pending: Promise<unknown>[] = [];
+  return { waitUntil: (p: Promise<unknown>) => void pending.push(p), settled: async () => { await new Promise((r) => setTimeout(r, 0)); await Promise.all(pending); } };
+};
 
 describe("withReguard", () => {
-  it("adds the /_s rewrite ahead of everything when there are no rewrites, keeping other settings", async () => {
-    const cfg = withReguard({ reactStrictMode: true, images: { domains: ["x"] } });
+  it("publishes the site id from REGUARD_KEY for pages rendered without it, and changes nothing else", () => {
+    const rewrites = async () => [{ source: "/blog/:slug", destination: "/news/:slug" }];
+    const cfg = withReguard({ reactStrictMode: true, rewrites, env: { A: "1" } }, { key: KEY });
+    expect(cfg.env).toEqual({ A: "1", NEXT_PUBLIC_REGUARD_SITE: "shop" });
+    expect(cfg.rewrites).toBe(rewrites);
     expect(cfg.reactStrictMode).toBe(true);
-    expect(cfg.images).toEqual({ domains: ["x"] });
-    expect(await rewritesOf(cfg)).toEqual({ beforeFiles: [RULE], afterFiles: [], fallback: [] });
+    expect("rewrites" in withReguard({}, { key: KEY })).toBe(false); // no route of its own: the middleware serves /_s/*
   });
 
-  it("keeps an array of rewrites (Next applies those after files)", async () => {
-    const mine = [{ source: "/blog/:slug", destination: "/news/:slug" }];
-    expect(await rewritesOf(withReguard({ rewrites: async () => mine }))).toEqual({ beforeFiles: [RULE], afterFiles: mine, fallback: [] });
+  it("takes the site id itself, for builds that don't have the key", () => {
+    expect(withReguard({}, { site: "shop-example-com" })).toEqual({ env: { NEXT_PUBLIC_REGUARD_SITE: "shop-example-com" } });
+    const mine = { poweredByHeader: false };
+    expect(withReguard(mine)).toBe(mine); // nothing to publish: unchanged
   });
 
-  it("keeps grouped rewrites, putting the rule first in beforeFiles", async () => {
-    const groups = {
-      beforeFiles: [{ source: "/a", destination: "/b" }],
-      afterFiles: [{ source: "/c", destination: "/d" }],
-      fallback: [{ source: "/:path*", destination: "https://old.example/:path*" }],
-    };
-    expect(await rewritesOf(withReguard({ rewrites: () => groups }))).toEqual({ ...groups, beforeFiles: [RULE, ...groups.beforeFiles] });
-    expect(await rewritesOf(withReguard({ rewrites: async () => ({ fallback: groups.fallback }) }))).toEqual({ beforeFiles: [RULE], fallback: groups.fallback });
+  it("wraps a config function", async () => {
+    const fn = withReguard(async (phase: string) => ({ env: { phase } }), { key: KEY });
+    expect((await fn("phase-production-build")).env).toEqual({ phase: "phase-production-build", NEXT_PUBLIC_REGUARD_SITE: "shop" });
   });
 
-  it("wraps a config function, and takes another collector", async () => {
-    const fn = withReguard(async (phase: string) => ({ env: { phase }, rewrites: async () => [{ source: "/x", destination: "/y" }] }), {
-      collector: "https://staging.reguard.example/",
-    });
-    const cfg = await fn("phase-production-build");
-    expect(cfg.env).toEqual({ phase: "phase-production-build" });
-    expect(await rewritesOf(cfg)).toEqual({
-      beforeFiles: [{ source: "/_s/:path*", destination: "https://staging.reguard.example/_s/:path*", basePath: false }],
-      afterFiles: [{ source: "/x", destination: "/y" }],
-      fallback: [],
-    });
+  it("points collector at the middleware, and refuses a site id it can't use", () => {
+    expect(() => withReguard({}, { collector: "https://x.example" } as never)).toThrow(/reguardMiddleware\(\) serves \/_s\/\*/);
+    expect(() => withReguard({}, { site: "shop example" })).toThrow(ReguardConfigError);
   });
 });
 
@@ -109,14 +119,88 @@ describe("reguardMiddleware", () => {
     expect((await api.json()) as { error: string }).toHaveProperty("error");
   });
 
-  it("lets everyone else through, and never blocks /_s/*", async () => {
+  it("lets everyone else through", async () => {
     const mw = reguardMiddleware({ block: true, key: KEY });
     const cookie = await flaggedCookie();
     expect(await mw(req("/api/answers"))).toBeUndefined(); // no verdict
     expect(await mw(req("/api/answers", { cookie: `_s=${sid}; _sv=v1.forged.sig` }))).toBeUndefined();
-    expect(await mw(req("/_s/sdk.js", { cookie }))).toBeUndefined();
-    expect(await mw(req("/_s/v1/beacon", { cookie }))).toBeUndefined();
     expect(await reguardMiddleware({ key: KEY })(req("/api/answers", { cookie }))).toBeUndefined(); // block off
+  });
+
+  it("serves /_s/* from Reguard (never blocked), keeping the visitor's cookies and sign-in headers on your server", async () => {
+    answer = () => new Response("/* sdk */", { status: 200, headers: { "content-type": "text/javascript", etag: 'W/"abc"', "set-cookie": "_s=new; Path=/" } });
+    const mw = reguardMiddleware({ block: true, key: KEY });
+    const cookie = `${await flaggedCookie()}; next-auth.session-token=SECRET`;
+    const res = (await mw(
+      req("/_s/sdk.js", {
+        cookie,
+        authorization: "Bearer SECRET",
+        referer: "https://shop.example/account/orders?id=5",
+        "x-forwarded-for": "203.0.113.7",
+        "x-vercel-ip-city": "Paris",
+        "if-none-match": 'W/"abc"',
+      }),
+    ))!;
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("/* sdk */");
+    expect(res.headers.get("set-cookie")).toBe("_s=new; Path=/");
+    const sent = calls.find((c) => c.url.endsWith("/_s/sdk.js"));
+    expect(sent!.url).toBe("https://api.reguard.site/_s/sdk.js");
+    expect(sent!.headers.get("cookie")).toBe(`_s=${sid}`);
+    expect(sent!.headers.get("authorization")).toBeNull();
+    expect(sent!.headers.get("referer")).toBe("https://shop.example/");
+    expect(sent!.headers.get("x-forwarded-for")).toBeNull();
+    expect(sent!.headers.get("x-vercel-ip-city")).toBeNull();
+    expect(sent!.headers.get("if-none-match")).toBe('W/"abc"');
+    expect(sent!.headers.get("x-reguard-site")).toMatch(/^shop\.[\w-]{16}$/);
+    expect(sent!.headers.get("x-reguard-visitor")).toMatch(/^[\w-]{22}\.[\w-]{16}$/); // a keyed hash, never the address
+    expect(summaries().filter((e) => String(e.url).includes("/_s/"))).toEqual([]); // the script's own traffic isn't summarized
+  });
+
+  it("reads the collector address when it starts, not when the app is built", async () => {
+    vi.stubEnv("REGUARD_COLLECTOR", "https://collector.internal.example/");
+    try {
+      await reguardMiddleware({ key: KEY })(req("/_s/v1/init", { cookie: `_s=${sid}` }));
+      expect(calls[0]!.url).toBe("https://collector.internal.example/_s/v1/init");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("reports what it decided without seeing the response: a dry run's would-block, a block's answer", async () => {
+    const cookie = await flaggedCookie();
+    const dry = nextEvent();
+    expect(await reguardMiddleware({ block: { dryRun: true }, key: KEY })(req("/pricing", { cookie, accept: "text/html" }), dry)).toBeUndefined();
+    await dry.settled();
+    const [would] = summaries();
+    expect(would).toMatchObject({ sid, method: "GET", decision: { reason: "flagged", dryRun: true } });
+    expect(would).not.toHaveProperty("status"); // the app answered; middleware never saw how
+    calls = [];
+    const live = nextEvent();
+    expect((await reguardMiddleware({ block: true, key: KEY })(req("/pricing", { cookie }), live))?.status).toBe(429);
+    await live.settled();
+    expect(summaries()[0]).toMatchObject({ status: 429, decision: { reason: "flagged", dryRun: false } });
+  });
+
+  it("reports clients that don't present as a browser; a visitor with a session costs nothing", async () => {
+    const mw = reguardMiddleware({ key: KEY });
+    const e = nextEvent();
+    await mw(req("/.env", { "user-agent": "python-requests/2.32", "x-forwarded-for": "203.0.113.7" }), e);
+    await mw(req("/pricing", { cookie: `_s=${sid}`, "user-agent": "Mozilla/5.0 Chrome/142.0", accept: "text/html" }), e);
+    await e.settled();
+    expect(summaries().map((x) => x.method + (x.sid ? " with session" : ""))).toEqual(["GET"]);
+    expect(summaries()[0]).toHaveProperty("visitor");
+    calls = [];
+    // A session lifted into a script: its cookie, a tool's client. Only the server sees this.
+    const lifted = nextEvent();
+    await reguardMiddleware({ key: KEY })(req("/api/items/7", { cookie: `_s=${sid}`, "user-agent": "python-requests/2.32.3", accept: "*/*" }), lifted);
+    await lifted.settled();
+    expect(summaries()).toEqual([expect.objectContaining({ sid, method: "GET", client: expect.objectContaining({ ua: "python-requests/2.32.3", hasCookie: true }) })]);
+    calls = [];
+    const off = nextEvent();
+    await reguardMiddleware({ key: KEY, collect: { requests: false } })(req("/.env", { "user-agent": "curl/8.7" }), off);
+    await off.settled();
+    expect(summaries()).toEqual([]); // the site's choice holds
   });
 
   it("honours labels and status", async () => {

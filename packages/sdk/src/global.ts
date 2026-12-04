@@ -1,3 +1,4 @@
+import { noticeMode, noticeText, showNotice } from "./notice.js";
 import { init, version, type ReDetectCollect } from "./index.js";
 import { prefixFromScript } from "./prefix.js";
 
@@ -10,6 +11,7 @@ import { prefixFromScript } from "./prefix.js";
 // while the page calls the site's own API).
 // What Reguard may receive: data-pages="masked|hashed|off", data-addresses="hashed|off",
 // data-behavior="off", data-skip="/account/*,/billing/*" (the same as `collect` in init()).
+// A notice to automated agents: data-notice="all|flagged", data-notice-text="…" (see notice.ts).
 // Without data-site nothing starts; call window.ReDetect.init({ site }) yourself instead.
 // Verdict changes are dispatched as a "re-detect:verdict" event on window.
 const w = window as unknown as { ReDetect?: { version: string; init: typeof init } };
@@ -29,10 +31,15 @@ if (Math.random() < 0) {
 const script = document.currentScript as HTMLScriptElement | null;
 const site = script?.dataset.site;
 if (site) {
+  const d0 = script?.dataset ?? {};
+  // data-notice="all": shown on every page, even when this visit is sampled out of reporting.
+  if (noticeMode(d0.notice) === "all") safeNotice(noticeText(d0.noticeText));
   const sample = Number(script?.dataset.sample ?? "1");
   if (!(Number.isFinite(sample) && Math.random() >= sample)) {
     const d = script?.dataset ?? {};
     void init({
+      notice: noticeMode(d.notice),
+      noticeText: d.noticeText || undefined,
       site,
       prefix: prefixFromScript(script?.src, location.href, d.prefix),
       persistentId: d.persistentId === "true",
@@ -42,5 +49,13 @@ if (site) {
       // Attribute strings as written; init() checks them and warns once about anything it can't use.
       collect: { pages: d.pages, addresses: d.addresses, behavior: d.behavior, skip: d.skip } as unknown as ReDetectCollect,
     });
+  }
+}
+
+function safeNotice(text: string): void {
+  try {
+    showNotice(text, "all");
+  } catch {
+    /* never surface into the host page */
   }
 }

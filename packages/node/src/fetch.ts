@@ -143,8 +143,12 @@ export interface ReguardFetch {
    * everyone else (the verdict is then ready for `verdict(request)`).
    */
   handle(request: Request, ctx?: { waitUntil?: WaitUntil }): Promise<Response | undefined>;
-  /** After your handler: queue the summary of its response. */
-  record(request: Request, response: Response, ctx?: { waitUntil?: WaitUntil }): void;
+  /**
+   * After your handler: queue the summary of its response. Middleware that never sees the response
+   * (Next.js) passes null: Reguard then reports only what it knows without one, its own decisions
+   * and requests from clients that don't present as a browser.
+   */
+  record(request: Request, response: Response | null, ctx?: { waitUntil?: WaitUntil }): void;
   /** handle + your handler + record. The platform's waitUntil is found among the handler's arguments. */
   wrap<A extends unknown[]>(handler: Handler<A>): Handler<A>;
   /** The visitor's verdict for a request that went through handle (null: none). */
@@ -310,11 +314,10 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
     }
     if (!health.canSend()) queue.length = 0;
   };
-  const flushSoon = (waitUntil?: WaitUntil, now = false) => {
-    if (!queue.length || inflight) return;
-    if (!now && Date.now() - lastFlush < flushIntervalMs && queue.length < 100) return;
-    inflight = flush().finally(() => (inflight = undefined));
-    waitUntil?.(inflight);
+  /** Starts a flush when one is due; resolves when the flush under way (if any) is done. */
+  const flushSoon = (now = false): Promise<void> | undefined => {
+    if (queue.length && !inflight && (now || Date.now() - lastFlush >= flushIntervalMs || queue.length >= 100)) inflight = flush().finally(() => (inflight = undefined));
+    return inflight;
   };
 
   const pushedFor = async (request: Request, verified: boolean): Promise<Verdict | null> => {
@@ -396,7 +399,7 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
     } catch (e) {
       log.once("onBlock-threw", "warn", `block.onBlock threw: ${(e as Error)?.message ?? e}`);
     }
-    log.debug(`${d.dryRun ? "would block" : "blocked"} ${request.method} ${d.path}: ${d.reason}`);
+    log.debug(`${d.dryRun ? "would block" : "blocked"} ${request.method} ${d.path}: ${d.reason}${d.pace ? ` (${d.pace})` : ""} from ${d.clientIp}`);
     if (d.dryRun) return undefined;
     const respond = block!.respond as FetchBlockOptions["respond"];
     if (respond) {
@@ -452,9 +455,12 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
     return undefined;
   };
 
-  const record = (request: Request, response: Response, ctx?: { waitUntil?: WaitUntil }) => {
+  const record = (request: Request, response: Response | null, ctx?: { waitUntil?: WaitUntil }) => {
     if (!collect.requests) return;
-    void (async () => {
+    // One task from describing the request to sending it, handed whole to the platform's waitUntil
+    // (bound to its context: Workers refuse a detached ctx.waitUntil): hashing finishes after the
+    // response has gone, and edge runtimes may stop a request's work then unless told to wait.
+    const task = (async () => {
       try {
         const url = new URL(request.url);
         const p = canonicalPath(url.pathname);
@@ -463,18 +469,23 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
         const sid = cookieValue(get("cookie"), SESSION_COOKIE);
         const decision = decisions.get(request);
         const target = `${url.pathname}${url.search}`;
-        if (!sid && !decision) {
-          if (options.watchSessionless === false || collect.addresses === "off") return;
-          const secure = url.protocol === "https:" ? true : undefined;
-          if (!watchworthy({ userAgent: get("user-agent") ?? "", acceptLanguage: get("accept-language"), accept: get("accept"), secFetchMode: get("sec-fetch-mode"), secChUa: get("sec-ch-ua"), secure, path: url.pathname, status: response.status })) return;
+        // A tool at work: a client that isn't a browser (a session lifted into a script, a scanner) or
+        // asks for what only tools ask for.
+        const toolLike = () =>
+          watchworthy({ userAgent: get("user-agent") ?? "", acceptLanguage: get("accept-language"), accept: get("accept"), secFetchMode: get("sec-fetch-mode"), secChUa: get("sec-ch-ua"), secure: url.protocol === "https:" ? true : undefined, path: url.pathname, status: response?.status });
+        if (!decision) {
+          if (!sid && (options.watchSessionless === false || collect.addresses === "off" || !toolLike())) return;
+          // Without the answer (middleware), a browser's request adds little to what its page reports,
+          // at one event a request; a tool's carrying a session is what only the server sees.
+          if (sid && !response && !toolLike()) return;
         }
         const a = addressFor(request);
         const hash = (s: string) => hmac(parsed.secret, s, 16);
-        const contentType = response.headers.get("content-type") ?? "";
-        const responseBytes = Number(response.headers.get("content-length") ?? 0) || 0;
+        const contentType = response?.headers.get("content-type") ?? "";
+        const responseBytes = Number(response?.headers.get("content-length") ?? 0) || 0;
         const requestBytes = Number(get("content-length") ?? 0) || 0;
         let exchange: ExchangeDescription | undefined;
-        if (!isSpeculativeHeaders(get) && isApiLike(target, contentType, requestBytes)) {
+        if (response && !isSpeculativeHeaders(get) && isApiLike(target, contentType, requestBytes)) {
           // describeExchange hashes synchronously and Web Crypto doesn't: one pass to learn what it
           // hashes, the hashes, then the real pass.
           const input = { method: request.method, url: target, requestContentType: get("content-type") ?? "", requestBody: "", requestBytes, status: response.status, responseContentType: contentType, responseBytes };
@@ -496,7 +507,7 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
           url: collect.pages === "masked" ? privateUrl(target) : "",
           ...(collect.pages !== "off" ? { item: await hash(`path:${url.pathname}`) } : {}),
           ...(collect.pages !== "masked" ? { traits: pathTraits(target, get("rsc") === "1") } : {}),
-          status: response.status,
+          ...(response ? { status: response.status } : {}),
           headers: Object.fromEntries(["rsc", "next-router-prefetch", "sec-purpose", "purpose"].flatMap((n) => (get(n) !== undefined ? [[n, get(n)!]] : []))),
           client: {
             ua: get("user-agent") ?? "",
@@ -517,14 +528,13 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
           ...(a.internal ? { internal: true } : {}),
         });
         if (queue.length > 5_000) queue.splice(0, queue.length - 5_000);
-        // Bound to its context: Workers refuse a detached ctx.waitUntil.
-        const waitUntil = ctx?.waitUntil ? (p: Promise<unknown>) => ctx.waitUntil!.call(ctx, p) : undefined;
         ensureTimer();
-        flushSoon(waitUntil, !!decision);
+        await flushSoon(!!decision);
       } catch (e) {
         onError(e);
       }
     })();
+    ctx?.waitUntil?.call(ctx, task);
   };
 
   // The flush timer starts with the first summary, never when reguardFetch() is called: Workers
@@ -533,7 +543,7 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
   const ensureTimer = () => {
     if (timer !== undefined || platform === "workers" || typeof setInterval !== "function") return;
     try {
-      timer = setInterval(() => flushSoon(undefined, true), flushIntervalMs);
+      timer = setInterval(() => void flushSoon(true), flushIntervalMs);
       (timer as { unref?: () => void }).unref?.();
     } catch {
       timer = null; // a runtime without timers: summaries go out with requests

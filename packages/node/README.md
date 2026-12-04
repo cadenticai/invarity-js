@@ -76,8 +76,8 @@ Dry-run decisions are on `req.reguardDecision` and in the dashboard as "would ha
 
 - **Fastify:** `import reguard from "reguard/fastify"` then `await app.register(reguard, { block: true })`;
   reads `request.ip` when `trustProxy` is set, and sets `request.reguard`.
-- **Next.js:** `withReguard()` in `next.config`, `<Script {...reguardScriptProps()} />`, and
-  `reguardMiddleware({ block: true })` in `middleware.ts` (or `proxy.ts`), from `reguard/next`.
+- **Next.js:** `reguardMiddleware({ block: true })` in `middleware.ts` (or `proxy.ts`), which also
+  serves `/_s/*`, and `<Script {...reguardScriptProps()} />`, from `reguard/next`.
 - **Hono, Remix, SvelteKit, Astro, Bun, Deno, Workers:** `reguardFetch()` from `reguard/fetch`, then
   `export default { fetch: rg.wrap(app.fetch) }`.
 
