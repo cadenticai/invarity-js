@@ -51,6 +51,33 @@ describe("reguard/fetch", () => {
     expect(batch?.body).toContain('"decision":{"reason":"flagged","dryRun":true}');
   });
 
+  it("works where Workers are strict: no timer until the first summary, and waitUntil called on its own context", async () => {
+    const intervals: unknown[] = [];
+    const realSetInterval = globalThis.setInterval;
+    globalThis.setInterval = ((...a: Parameters<typeof setInterval>) => {
+      intervals.push(a);
+      return realSetInterval(...a);
+    }) as typeof setInterval;
+    try {
+      const rg = reguardFetch({ key, fetch: fakeFetch, logger: false, platform: "workers" });
+      expect(intervals).toHaveLength(0); // module scope: nothing scheduled
+      const held: Array<Promise<unknown>> = [];
+      const ctx = {
+        waitUntil(this: unknown, p: Promise<unknown>) {
+          if (this !== ctx) throw new TypeError("Illegal invocation");
+          held.push(p);
+        },
+      };
+      const req = new Request("https://shop.example/api/items", { headers: { cookie: await verdictCookie(key, { claims: [claim("rea")] }) } });
+      rg.record(req, Response.json({ ok: true }), ctx);
+      for (let i = 0; i < 50 && !held.length; i++) await new Promise((r) => setTimeout(r, 10));
+      expect(held.length).toBeGreaterThan(0);
+      expect(intervals).toHaveLength(0); // on Workers summaries go out through waitUntil, never a timer
+    } finally {
+      globalThis.setInterval = realSetInterval;
+    }
+  });
+
   it("refuses options the edge can't honour", () => {
     expect(() => reguardFetch({ key, block: { require: ["/api/*"] } as never })).toThrow(expect.objectContaining({ option: "block.require" }));
     expect(() => reguardFetch({ key, forward: false } as never)).toThrow(expect.objectContaining({ code: "removed_option" }));

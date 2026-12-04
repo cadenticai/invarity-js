@@ -78,6 +78,18 @@ export async function reguardVerdict(request: { headers: { get(name: string): st
   return prev?.site === parsed.site ? readVerdictFrom(prev.secret, prev.site, cookie) : null;
 }
 
+/**
+ * NEXT_PUBLIC_REGUARD_SITE (set by withReguard). Written out literally so Next.js inlines it into
+ * browser code; outside Next (no `process`), undefined.
+ */
+function publicSite(): string | undefined {
+  try {
+    return process.env.NEXT_PUBLIC_REGUARD_SITE || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 let warned = false;
 
 export type ReguardScriptProps = { src: string; async: true; referrerPolicy: "origin"; nonce?: string } & { [attr: `data-${string}`]: string };
@@ -90,7 +102,7 @@ export type ReguardScriptProps = { src: string; async: true; referrerPolicy: "or
  * origin-only Referer, so the page's own address never rides along on its requests.
  */
 export function reguardScriptProps(options: { key?: string; collect?: Omit<CollectOptions, "requests">; nonce?: string; cookieDomain?: string } = {}): ReguardScriptProps {
-  const site = parseSiteKey((options.key ?? envValue("REGUARD_KEY"))?.trim())?.site ?? envValue("NEXT_PUBLIC_REGUARD_SITE");
+  const site = parseSiteKey((options.key ?? envValue("REGUARD_KEY"))?.trim())?.site ?? publicSite();
   if (!site && !warned) {
     warned = true;
     console.warn("[reguard] REGUARD_KEY is not set (and withReguard didn't provide NEXT_PUBLIC_REGUARD_SITE): the script will load but not start.");

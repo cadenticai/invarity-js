@@ -483,15 +483,28 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
           ...(a.internal ? { internal: true } : {}),
         });
         if (queue.length > 5_000) queue.splice(0, queue.length - 5_000);
-        flushSoon(ctx?.waitUntil, !!decision);
+        // Bound to its context: Workers refuse a detached ctx.waitUntil.
+        const waitUntil = ctx?.waitUntil ? (p: Promise<unknown>) => ctx.waitUntil!.call(ctx, p) : undefined;
+        ensureTimer();
+        flushSoon(waitUntil, !!decision);
       } catch (e) {
         onError(e);
       }
     })();
   };
 
-  const timer = typeof setInterval === "function" ? setInterval(() => flushSoon(undefined, true), flushIntervalMs) : undefined;
-  (timer as { unref?: () => void } | undefined)?.unref?.();
+  // The flush timer starts with the first summary, never when reguardFetch() is called: Workers
+  // refuse timers outside a request, and there summaries go out through waitUntil instead.
+  let timer: unknown;
+  const ensureTimer = () => {
+    if (timer !== undefined || platform === "workers" || typeof setInterval !== "function") return;
+    try {
+      timer = setInterval(() => flushSoon(undefined, true), flushIntervalMs);
+      (timer as { unref?: () => void }).unref?.();
+    } catch {
+      timer = null; // a runtime without timers: summaries go out with requests
+    }
+  };
 
   return {
     site,

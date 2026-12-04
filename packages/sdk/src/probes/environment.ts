@@ -82,7 +82,9 @@ export function collectStackTells(rec: Recorder): void {
     if (!req) return;
     req
       .call(navigator, "com.widevine.alpha", [
-        { videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"' }] },
+        // Widevine's baseline level (every Widevine CDM has it): naming one keeps Chrome from
+        // logging a robustness warning in the host page's console.
+        { videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"', robustness: "SW_SECURE_CRYPTO" }] },
       ])
       .then(() => rec.set("c.widevine", true))
       .catch(() => rec.set("c.widevine", false));
