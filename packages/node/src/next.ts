@@ -25,6 +25,17 @@ import { type FetchBlockOptions, reguardFetch } from "./fetch.js";
 export type { Decision, Verdict, VerdictSource } from "./core.js";
 export type { FetchBlockOptions as BlockOptions } from "./fetch.js";
 export { type BlockReason, ReguardConfigError } from "./config.js";
+export {
+  type EventsPage,
+  type ReguardApiOptions,
+  type ReguardEvent,
+  type ReguardEventType,
+  type VisitorStatus,
+  ReguardApiError,
+  ReguardWebhookError,
+  reguardApi,
+  verifyWebhook,
+} from "./api.js";
 export type { AddressesMode, CollectOptions, Label, PagesMode, Stage, VerdictClaim } from "@re-detect/shared";
 
 interface Rewrite {

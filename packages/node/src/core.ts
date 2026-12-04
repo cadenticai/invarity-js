@@ -10,6 +10,11 @@ export interface Verdict extends VerdictPayload {
   /** Where the claims came from. */
   source: VerdictSource;
   /**
+   * The visitor's id (collector 0.9+; null from older ones): stable across its page loads, signed
+   * by Reguard. Look it up with `reguardApi().visitor(id)`, or match it to webhook events.
+   */
+  visitor: string | null;
+  /**
    * Whether there is a claim for one of `labels` (default: any) at `minStage` or above (default
    * "candidate", i.e. including rules still on trial).
    */
@@ -18,10 +23,14 @@ export interface Verdict extends VerdictPayload {
 
 export const STAGE_RANK: Record<Stage, number> = { candidate: 0, alert: 1, enforce: 2 };
 
+/** A visitor id as the collector issues them (`vis_` and 22 characters); anything else is ignored. */
+export const visitorIdOf = (v: unknown): string | undefined => (typeof v === "string" && /^vis_[\w-]{22}$/.test(v) ? v : undefined);
+
 export function withFlagged(p: VerdictPayload, source: VerdictSource = "browser"): Verdict {
   return {
     ...p,
     source,
+    visitor: visitorIdOf(p.vid) ?? null,
     flagged({ labels, minStage = "candidate" } = {}) {
       const want = typeof labels === "string" ? [labels] : labels?.length ? labels : undefined;
       const rank = STAGE_RANK[minStage] ?? 0;
@@ -36,8 +45,9 @@ export function mergeVerdicts(browser: Verdict | null, pushed: Verdict | null): 
   if (!browser) return withFlagged(pushed, "server");
   const rules = new Set(browser.claims.map((c) => `${c.rule}|${c.label}|${c.stage}`));
   const claims = [...browser.claims, ...pushed.claims.filter((c) => !rules.has(`${c.rule}|${c.label}|${c.stage}`))];
-  const { source: _s, flagged: _f, ...payload } = browser;
-  return withFlagged({ ...payload, claims, outcome: claims.length && payload.outcome === "insufficient_evidence" ? "review" : payload.outcome }, "both");
+  const { source: _s, flagged: _f, visitor: _v, ...payload } = browser;
+  const vid = visitorIdOf(payload.vid) ?? visitorIdOf(pushed.vid);
+  return withFlagged({ ...payload, ...(vid ? { vid } : {}), claims, outcome: claims.length && payload.outcome === "insufficient_evidence" ? "review" : payload.outcome }, "both");
 }
 
 /** Verify the visitor's verdict from a Cookie header. Null when absent, forged, expired or another session's. */
@@ -111,8 +121,8 @@ export function verdictAgeMs(v: { exp: number }, now = Date.now()): number {
 }
 
 /** Claims the collector sent back to a site's server (no token: they arrived over its authenticated channel). */
-export function pushedVerdict(sid: string, site: string, claims: VerdictClaim[], now = Date.now()): Verdict {
-  return withFlagged({ v: 1, sid, site, outcome: claims.length ? "review" : "insufficient_evidence", claims, exp: now + 60_000 }, "server");
+export function pushedVerdict(sid: string, site: string, claims: VerdictClaim[], now = Date.now(), vid?: string): Verdict {
+  return withFlagged({ v: 1, sid, site, outcome: claims.length ? "review" : "insufficient_evidence", claims, exp: now + 60_000, ...(vid ? { vid } : {}) }, "server");
 }
 
 // ---------------------------------------------------------------------------------------------

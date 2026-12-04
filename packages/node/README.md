@@ -33,7 +33,27 @@ app.get("/api/export", (req, res) => {
 ```
 
 `req.reguard` is the visitor's verified verdict (or `null`): its `claims`, where they came from
-(`source`: the browser, your server's summaries, or both) and `flagged({ labels, minStage })`.
+(`source`: the browser, your server's summaries, or both), `flagged({ labels, minStage })`, and
+`visitor`, Reguard's id for the visitor across its page loads. It's signed, so trust it over any
+cookie: store it with your user's session, look it up, or match it to webhook events.
+
+## Visitors and webhooks
+
+```js
+import { reguardApi, verifyWebhook } from "reguard";
+
+const v = await reguardApi().visitor(req.reguard.visitor);   // REGUARD_KEY from the environment
+if (v.caught) { /* v.labels, v.stage, v.catches, v.returns */ }
+
+app.post("/hooks/reguard", express.raw({ type: "application/json" }), async (req, res) => {
+  const event = await verifyWebhook(req.body, req.headers["reguard-signature"]);  // REGUARD_WEBHOOK_SECRET
+  // event.type: "visitor.caught", "visitor.escalated", "visitor.returned" or "ping"
+  res.sendStatus(204);
+});
+```
+
+Add webhook URLs under Settings, Notifications. Prefer polling? `reguardApi().events({ after })`
+returns the same events, oldest first, with a cursor.
 
 ## Block: dry run first
 
@@ -70,6 +90,8 @@ const key = testKey("shop");            // reguard({ key }) in your test app
 const cookie = await verdictCookie(key, { claims: [claim("unauthorized_extraction")] });
 await request(app).get("/api/items").set("cookie", cookie).expect(429);
 ```
+
+`signWebhook(secret, body)` signs a made-up delivery for testing your webhook handler.
 
 ## More
 

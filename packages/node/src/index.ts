@@ -85,7 +85,25 @@ import { Health, type HealthState, type Log, makeLog } from "./health.js";
 export type { AddressesMode, ClientIpMode, CollectOptions, Label, PagesMode, Stage, VerdictClaim } from "@re-detect/shared";
 export type { Decision, PaceConfig, PaceKind, PaceRate, Verdict, VerdictSource } from "./core.js";
 export { type BlockReason, type ConfigErrorCode, type LoggerLike, ReguardConfigError } from "./config.js";
+import { type EventsPage, type ReguardApi, ReguardApiError, reguardApi, type VisitorStatus } from "./api.js";
 export type { HealthState } from "./health.js";
+export {
+  type EventsPage,
+  type ReguardApi,
+  type ReguardApiOptions,
+  type ReguardEvent,
+  type ReguardEventType,
+  type ReguardWebhookErrorCode,
+  type ReturnReason,
+  type VisitorCatch,
+  type VisitorLink,
+  type VisitorReturn,
+  type VisitorStatus,
+  ReguardApiError,
+  ReguardWebhookError,
+  reguardApi,
+  verifyWebhook,
+} from "./api.js";
 export { formatSiteKey, parseSiteKey, type ParsedSiteKey } from "@re-detect/shared";
 
 declare global {
@@ -225,6 +243,10 @@ export interface ReguardMiddleware {
   flush(): Promise<void>;
   /** Stop the summary timer and send what's queued (e.g. on shutdown). */
   close(): Promise<void>;
+  /** A visitor by the id in its verdict (`req.reguard.visitor`): see reguardApi(). */
+  visitor(id: string): Promise<VisitorStatus>;
+  /** The event feed, for polling instead of webhooks: see reguardApi(). */
+  events(options?: Parameters<ReguardApi["events"]>[0]): Promise<EventsPage>;
 }
 
 const PREFIX = "/_s";
@@ -397,6 +419,11 @@ export function reguard(options: ReguardOptions = {}): ReguardMiddleware {
     passthrough.status = () => ({ enabled: false, collector: "off", since: Date.now(), failOpen: false, queued: 0, blocking: "off" });
     passthrough.flush = async () => {};
     passthrough.close = async () => {};
+    const off = async () => {
+      throw new ReguardApiError(0, "Reguard is off here: no valid REGUARD_KEY.");
+    };
+    passthrough.visitor = off;
+    passthrough.events = off;
     return passthrough;
   }
 
@@ -779,6 +806,9 @@ export function reguard(options: ReguardOptions = {}): ReguardMiddleware {
 
   const blocking: ReguardStatus["blocking"] = !blockCfg ? "off" : allDry ? "dry run" : blockCfg.dryRun.size ? "partial dry run" : "on";
   Object.defineProperty(middleware, "site", { value: site });
+  const api = reguardApi({ key, collector, fetch: doFetch, timeoutMs: o.timeoutMs });
+  middleware.visitor = (id) => api.visitor(id);
+  middleware.events = (q) => api.events(q);
   middleware.scriptTag = (opts) => renderScriptTag(tagSettings, opts?.nonce);
   middleware.status = () => ({
     enabled: true,
@@ -1063,16 +1093,17 @@ export function createReDetect(opts: ReDetectServerOptions, wiring: Wiring = {})
 
   // Claims the collector sends back with its reply to a batch: sessions by id, visitors by keyed
   // hash. Blocking can then act without the browser (no script, dropped cookies, a lifted verdict).
-  const pushed = new Map<string, { claims: VerdictClaim[]; until: number }>();
+  const pushed = new Map<string, { claims: VerdictClaim[]; until: number; vid?: string }>();
   const PUSHED_TTL_MS = 10 * 60_000;
+  const vidOf = (v: unknown) => (typeof v === "string" && /^vis_[\w-]{22}$/.test(v) ? v : undefined);
   const isClaims = (c: unknown): c is VerdictClaim[] =>
     Array.isArray(c) && c.every((x) => !!x && typeof (x as VerdictClaim).rule === "string" && typeof (x as VerdictClaim).label === "string" && typeof (x as VerdictClaim).stage === "string");
   const absorb = (body: unknown) => {
-    const f = (body as { flagged?: { sessions?: Array<{ sid?: unknown; claims?: unknown }>; visitors?: Array<{ visitor?: unknown; claims?: unknown }> } } | null)?.flagged;
+    const f = (body as { flagged?: { sessions?: Array<{ sid?: unknown; claims?: unknown; vid?: unknown }>; visitors?: Array<{ visitor?: unknown; claims?: unknown; vid?: unknown }> } } | null)?.flagged;
     if (!f) return;
     const now = Date.now();
-    for (const x of f.sessions ?? []) if (typeof x.sid === "string" && isClaims(x.claims)) pushed.set(`s:${x.sid}`, { claims: x.claims, until: now + PUSHED_TTL_MS });
-    for (const x of f.visitors ?? []) if (typeof x.visitor === "string" && isClaims(x.claims)) pushed.set(`v:${x.visitor}`, { claims: x.claims, until: now + PUSHED_TTL_MS });
+    for (const x of f.sessions ?? []) if (typeof x.sid === "string" && isClaims(x.claims)) pushed.set(`s:${x.sid}`, { claims: x.claims, until: now + PUSHED_TTL_MS, vid: vidOf(x.vid) });
+    for (const x of f.visitors ?? []) if (typeof x.visitor === "string" && isClaims(x.claims)) pushed.set(`v:${x.visitor}`, { claims: x.claims, until: now + PUSHED_TTL_MS, vid: vidOf(x.vid) });
     if (pushed.size > 50_000) for (const [k, e] of pushed) if (e.until < now) pushed.delete(k);
   };
   /**
@@ -1088,11 +1119,15 @@ export function createReDetect(opts: ReDetectServerOptions, wiring: Wiring = {})
     const address = collect.addresses !== "off" && !verified && !a.internal ? a.address : "";
     const now = Date.now();
     const claims: VerdictClaim[] = [];
+    let vid: string | undefined;
     for (const k of [sid ? `s:${sid}` : "", address ? `v:${visitorHash(secret, address)}` : ""]) {
       const e = k ? pushed.get(k) : undefined;
-      if (e && e.until > now) claims.push(...e.claims);
+      if (e && e.until > now) {
+        claims.push(...e.claims);
+        vid ??= e.vid;
+      }
     }
-    return claims.length ? pushedVerdict(sid ?? "", opts.site, claims, now) : null;
+    return claims.length ? pushedVerdict(sid ?? "", opts.site, claims, now, vid) : null;
   };
 
   // Batches go out only while Reguard accepts them (see Health): paused for an hour after a 429

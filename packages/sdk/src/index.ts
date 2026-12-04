@@ -24,6 +24,7 @@ import { startAxMutationProbe } from "./probes/experimental.js";
 import { isCrossOrigin } from "./prefix.js";
 import { Recorder } from "./recorder.js";
 import { hooks, idle, initPristineRealm, randomId, safe } from "./util.js";
+import { deviceKey } from "./device.js";
 
 export interface ReDetectOptions {
   /** The site's public id (from your Reguard dashboard). */
@@ -163,6 +164,9 @@ async function start(opts: ReDetectOptions): Promise<void> {
     // site keeps its page addresses to itself (the browser has no key to hash them with).
     path: collect.pages === "masked" ? normalizeEndpoint(location.pathname).slice(0, 256) : undefined,
     deviceId: opts.persistentId ? persistentDeviceId() : randomId(10),
+    ...(opts.persistentId ? { persistent: true } : {}),
+    // Only used together with the visitor's address: not sent when the site withholds addresses.
+    ...(collect.addresses !== "off" ? { dk: deviceKey() } : {}),
     collect: collectReport(collect),
     ...(opts.fresh && opts.fresh > 0 ? { fresh: Math.round(opts.fresh) } : {}),
   };

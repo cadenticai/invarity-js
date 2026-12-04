@@ -81,6 +81,24 @@ import { Health, makeLog } from "./health.js";
 
 export type { Decision, Verdict, VerdictSource } from "./core.js";
 export { type BlockReason, ReguardConfigError } from "./config.js";
+export {
+  type EventsPage,
+  type ReguardApi,
+  type ReguardApiOptions,
+  type ReguardEvent,
+  type ReguardEventType,
+  type ReguardWebhookErrorCode,
+  type ReturnReason,
+  type VisitorCatch,
+  type VisitorLink,
+  type VisitorReturn,
+  type VisitorStatus,
+  ReguardApiError,
+  ReguardWebhookError,
+  reguardApi,
+  verifyWebhook,
+} from "./api.js";
+import { type EventsPage, type ReguardApi, ReguardApiError, reguardApi, type VisitorStatus } from "./api.js";
 
 export interface FetchBlockOptions extends Omit<BlockBase, "require" | "requireMaxAgeMs" | "requireGraceMs" | "requireGraceRequests" | "requireGracePages" | "requireRefreshRequests" | "requireRefreshMs"> {
   allowIf?: (request: Request) => boolean;
@@ -135,6 +153,10 @@ export interface ReguardFetch {
   decision(request: Request): Decision | null;
   scriptTag(options?: { nonce?: string }): string;
   flush(): Promise<void>;
+  /** A visitor by the id in its verdict: see reguardApi(). */
+  visitor(id: string): Promise<VisitorStatus>;
+  /** The event feed, for polling instead of webhooks: see reguardApi(). */
+  events(options?: Parameters<ReguardApi["events"]>[0]): Promise<EventsPage>;
 }
 
 const enc = new TextEncoder();
@@ -205,6 +227,12 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
       decision: () => null,
       scriptTag: () => "",
       flush: async () => {},
+      visitor: async () => {
+        throw new ReguardApiError(0, "Reguard is off here: no valid REGUARD_KEY.");
+      },
+      events: async () => {
+        throw new ReguardApiError(0, "Reguard is off here: no valid REGUARD_KEY.");
+      },
     };
   }
   const site = parsed.site;
@@ -212,6 +240,7 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
   const prev = parseSiteKey((options.previousKey ?? envValue("REGUARD_KEY_PREVIOUS"))?.trim());
   if (prev?.site === site && prev.secret !== parsed.secret) secrets.push(prev.secret);
   const collector = collectorBase(options.collector ?? envValue("REGUARD_COLLECTOR"));
+  const api = reguardApi({ key, collector, fetch: doFetch, timeoutMs });
   const platform = options.platform ?? detectPlatform(typeof process !== "undefined" ? process.env : undefined) ?? (typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers" ? "workers" : null);
   const health = new Health(log);
   const allDry = !block || BLOCK_REASONS.every((r) => block.dryRun.has(r));
@@ -246,7 +275,7 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
   };
 
   // Server-pushed claims and summaries, as in reguard(): batched, sent with waitUntil when there is one.
-  const pushed = new Map<string, { claims: VerdictClaim[]; until: number }>();
+  const pushed = new Map<string, { claims: VerdictClaim[]; until: number; vid?: string }>();
   const queue: Record<string, unknown>[] = [];
   let inflight: Promise<void> | undefined;
   let lastFlush = 0;
@@ -266,10 +295,11 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
         else if (res.status >= 500) health.failing(`HTTP ${res.status}`);
         else if (res.ok) {
           health.ok();
-          const f = ((await res.json().catch(() => null)) as { flagged?: { sessions?: Array<{ sid?: unknown; claims?: unknown }>; visitors?: Array<{ visitor?: unknown; claims?: unknown }> } } | null)?.flagged;
+          const f = ((await res.json().catch(() => null)) as { flagged?: { sessions?: Array<{ sid?: unknown; claims?: unknown; vid?: unknown }>; visitors?: Array<{ visitor?: unknown; claims?: unknown; vid?: unknown }> } } | null)?.flagged;
           const now = Date.now();
-          for (const x of f?.sessions ?? []) if (typeof x.sid === "string" && Array.isArray(x.claims)) pushed.set(`s:${x.sid}`, { claims: x.claims as VerdictClaim[], until: now + 600_000 });
-          for (const x of f?.visitors ?? []) if (typeof x.visitor === "string" && Array.isArray(x.claims)) pushed.set(`v:${x.visitor}`, { claims: x.claims as VerdictClaim[], until: now + 600_000 });
+          const vidOf = (v: unknown) => (typeof v === "string" && /^vis_[\w-]{22}$/.test(v) ? v : undefined);
+          for (const x of f?.sessions ?? []) if (typeof x.sid === "string" && Array.isArray(x.claims)) pushed.set(`s:${x.sid}`, { claims: x.claims as VerdictClaim[], until: now + 600_000, vid: vidOf(x.vid) });
+          for (const x of f?.visitors ?? []) if (typeof x.visitor === "string" && Array.isArray(x.claims)) pushed.set(`v:${x.visitor}`, { claims: x.claims as VerdictClaim[], until: now + 600_000, vid: vidOf(x.vid) });
           if (pushed.size > 50_000) pushed.clear();
         }
         if (!res.ok) onError(new Error(`collector answered ${res.status} to /v1/server`));
@@ -295,11 +325,15 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
     const claims: VerdictClaim[] = [];
     const k = [sid ? `s:${sid}` : ""];
     if (collect.addresses !== "off" && !verified && !a.internal && a.address) k.push(`v:${await hmac(parsed.secret, `visitor:${a.address}`, 22)}`);
+    let vid: string | undefined;
     for (const x of k) {
       const e = x ? pushed.get(x) : undefined;
-      if (e && e.until > now) claims.push(...e.claims);
+      if (e && e.until > now) {
+        claims.push(...e.claims);
+        vid ??= e.vid;
+      }
     }
-    return claims.length ? pushedVerdict(sid ?? "", site, claims, now) : null;
+    return claims.length ? pushedVerdict(sid ?? "", site, claims, now, vid) : null;
   };
 
   const proxy = async (request: Request, p: CanonicalPath): Promise<Response> => {
@@ -533,5 +567,7 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
       await inflight;
       await flush();
     },
+    visitor: (id) => api.visitor(id),
+    events: (q) => api.events(q),
   };
 }

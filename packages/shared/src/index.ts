@@ -32,6 +32,14 @@ export interface InitRequest {
    */
   path?: string;
   deviceId: string;
+  /** Whether `deviceId` persists across visits (the site turned on `persistentId`; SDK 0.9+). */
+  persistent?: boolean;
+  /**
+   * A hash of this device's traits (screen, time zone, languages, cores, memory; SDK 0.9+), never the
+   * traits themselves. The collector keeps it only for visitors it catches, to recognize their next
+   * session without cookies.
+   */
+  dk?: string;
   /** The site's data choices (SDK 0.6+), so the collector honours them and reviewers see them. */
   collect?: CollectReport;
   /** Seconds between verdict refreshes the site asks for (data-fresh, block.require): never sampled out (SDK 0.8+). */
@@ -112,5 +120,6 @@ export * from "./collect.js";
 export * from "./allowance.js";
 export * from "./address.js";
 export * from "./paths.js";
+export * from "./webhooks.js";
 import type { VerdictClaim } from "./verdict.js";
 import type { CollectReport } from "./collect.js";

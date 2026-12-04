@@ -23,6 +23,12 @@ export interface VerdictPayload {
   claims: VerdictClaim[];
   /** Expiry, epoch ms. */
   exp: number;
+  /**
+   * The visitor (collector 0.9+): Reguard's id for everything one browser does, stable across its page
+   * loads. Signed with the rest, so it can't be forged; use it to look the visitor up (GET
+   * /v1/visitors/:id) or to match webhook events.
+   */
+  vid?: string;
 }
 
 export const VERDICT_COOKIE = "_sv";
