@@ -113,26 +113,26 @@ describe("verifyWebhook", () => {
   const body = JSON.stringify(event);
 
   it("returns the event when the signature checks out", async () => {
-    const sig = await signWebhook("whsec_test", body);
-    expect(await verifyWebhook(body, sig, "whsec_test")).toEqual(event);
-    expect(await verifyWebhook(new TextEncoder().encode(body), [sig], "whsec_test")).toEqual(event);
-    process.env.REGUARD_WEBHOOK_SECRET = "whsec_env";
+    const sig = await signWebhook("rgwh_test", body);
+    expect(await verifyWebhook(body, sig, "rgwh_test")).toEqual(event);
+    expect(await verifyWebhook(new TextEncoder().encode(body), [sig], "rgwh_test")).toEqual(event);
+    process.env.REGUARD_WEBHOOK_SECRET = "rgwh_env";
     try {
-      expect(await verifyWebhook(body, await signWebhook("whsec_env", body))).toEqual(event);
+      expect(await verifyWebhook(body, await signWebhook("rgwh_env", body))).toEqual(event);
     } finally {
       delete process.env.REGUARD_WEBHOOK_SECRET;
     }
   });
 
   it("refuses a tampered, replayed or unsigned delivery, and a body that isn't an event", async () => {
-    const sig = await signWebhook("whsec_test", body, { timestamp: 1_800_000_000 });
-    await expect(verifyWebhook(body.replace("evt_1", "evt_2"), sig, "whsec_test", { now: 1_800_000_000 })).rejects.toMatchObject({ code: "bad_signature" });
-    await expect(verifyWebhook(body, sig, "whsec_test", { now: 1_800_000_000 + 301 })).rejects.toMatchObject({ code: "expired" });
-    await expect(verifyWebhook(body, undefined, "whsec_test")).rejects.toBeInstanceOf(ReguardWebhookError);
+    const sig = await signWebhook("rgwh_test", body, { timestamp: 1_800_000_000 });
+    await expect(verifyWebhook(body.replace("evt_1", "evt_2"), sig, "rgwh_test", { now: 1_800_000_000 })).rejects.toMatchObject({ code: "bad_signature" });
+    await expect(verifyWebhook(body, sig, "rgwh_test", { now: 1_800_000_000 + 301 })).rejects.toMatchObject({ code: "expired" });
+    await expect(verifyWebhook(body, undefined, "rgwh_test")).rejects.toBeInstanceOf(ReguardWebhookError);
     await expect(verifyWebhook(body, sig)).rejects.toMatchObject({ code: "missing_secret" });
     // Parsed JSON (a body parser ran first) gets a clear message, not a byte-level error.
-    await expect(verifyWebhook({ id: "evt_1" } as never, sig, "whsec_test")).rejects.toThrow(/raw request body/);
+    await expect(verifyWebhook({ id: "evt_1" } as never, sig, "rgwh_test")).rejects.toThrow(/raw request body/);
     const text = "not json";
-    await expect(verifyWebhook(text, await signWebhook("whsec_test", text), "whsec_test")).rejects.toMatchObject({ code: "bad_payload" });
+    await expect(verifyWebhook(text, await signWebhook("rgwh_test", text), "rgwh_test")).rejects.toMatchObject({ code: "bad_payload" });
   });
 });

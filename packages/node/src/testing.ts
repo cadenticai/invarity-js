@@ -53,7 +53,7 @@ export async function verdictCookie(key: string, options: { claims?: VerdictClai
  * signed with `secret` at `timestamp` (epoch seconds, default now): test your handler without Reguard.
  *
  *   const body = JSON.stringify({ id: "evt_1", type: "visitor.caught", created: 0, site: "shop", data: {} });
- *   await request(app).post("/hooks/reguard").set("reguard-signature", await signWebhook("whsec_test", body)).send(body);
+ *   await request(app).post("/hooks/reguard").set("reguard-signature", await signWebhook("rgwh_test", body)).send(body);
  */
 export function signWebhook(secret: string, payload: string | Uint8Array, options: { timestamp?: number } = {}): Promise<string> {
   return signWebhookPayload(secret, payload, options.timestamp ?? Math.floor(Date.now() / 1000));
