@@ -7,7 +7,8 @@
  * one. A rule checked against only one form can be walked around with the other (`/%61pi/items`
  * reaches `/api/items`; `/app.js%2Emap` is served as `/app.js.map`). So every rule sees both:
  * - `raw`: the path as sent, without query or fragment (absolute-form targets cut to their path);
- * - `decoded`: percent-decoded once, `//` collapsed and `.`/`..` segments resolved.
+ * - `decoded`: percent-decoded once, `\` read as `/` (as URL parsers read it), `//` collapsed and
+ *   `.`/`..` segments resolved.
  * Protections apply when either form matches; exemptions only when both do. Summaries keep the raw
  * path.
  */
@@ -56,10 +57,13 @@ export function canonicalPath(target: string | undefined): CanonicalPath {
   const cut = t.search(/[?#]/);
   let raw = cut === -1 ? t : t.slice(0, cut);
   if (!raw.startsWith("/")) raw = `/${raw}`;
-  return { raw, decoded: normalizeSegments(decodeOnce(raw)) };
+  return { raw, decoded: normalizeSegments(decodeOnce(raw).replace(/\\/g, "/")) };
 }
 
-/** A protection (require, source maps, skip, ignore) applies when either form matches. */
+/**
+ * A protection (require, source maps, skip, ignore) applies when either form matches; build its
+ * matcher with protectionMatcher, which ignores case (routers like Express's match /API as /api).
+ */
 export function matchesEither(matcher: (path: string) => boolean, p: CanonicalPath): boolean {
   return matcher(p.raw) || matcher(p.decoded);
 }

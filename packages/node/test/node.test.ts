@@ -95,19 +95,21 @@ describe("middleware", () => {
     await fetch(`${base}/.env`);
     expect((seen as { sid?: string })?.sid).toBe("abc123");
     await reDetect.close();
+    // The script client's request (a tool carrying a session) goes out at once; the rest at close.
     const batches = f.calls.filter((c) => c.url === "https://c.example/_s/v1/server");
-    expect(batches).toHaveLength(1);
-    expect(batches[0]!.init.headers).toMatchObject({ authorization: `Bearer ${SITE_KEY}` });
-    const body = String(batches[0]!.init.body);
-    for (const secret of ["alice", "hunter2"]) expect(body).not.toContain(secret);
-    const sent = JSON.parse(body) as { site: string; events: Array<Record<string, any>> };
+    expect(batches.length).toBeGreaterThanOrEqual(1);
+    for (const b of batches) expect(b.init.headers).toMatchObject({ authorization: `Bearer ${SITE_KEY}` });
+    const bodies = batches.map((b) => String(b.init.body));
+    for (const secret of ["alice", "hunter2"]) for (const body of bodies) expect(body).not.toContain(secret);
+    const parsed = bodies.map((b) => JSON.parse(b) as { site: string; events: Array<Record<string, any>> });
+    const sent = { site: parsed[0]!.site, events: parsed.flatMap((p) => p.events) };
     expect(sent.site).toBe("shop");
     expect(sent.events.map((e) => e.url)).toEqual(["/api/search?q=&page=", "/healthz", "/.env"]);
     const probe = sent.events[2]!;
     expect(probe.sid).toBeUndefined();
     expect(probe.visitor).toMatch(/^[\w-]{22}$/);
     expect(probe.client.secure).toBe(true); // loopback: browsers would send fetch metadata here
-    expect(body).not.toContain("127.0.0.1"); // the address itself never leaves the site
+    for (const body of bodies) expect(body).not.toContain("127.0.0.1"); // the address itself never leaves the site
     expect(sent.events[0]!.visitor).toBeUndefined(); // sessions need no visitor key
     const e = sent.events[0]!;
     expect(e.sid).toBe("abc123");

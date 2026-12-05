@@ -134,6 +134,21 @@ export function browserIncoherence(h: BrowserHeaders): string[] {
 }
 
 /**
+ * Whether a request presents as a person's browser: a browser's user agent (not a tool's), the
+ * fetch metadata every current browser sends to a secure origin (Sec-Fetch-Dest), and nothing
+ * incoherent (Accept-Language present, client hints matching the user agent). A script that adds
+ * one browser header doesn't pass. Such requests get to run the page and earn their own verdict:
+ * pace and claims keyed by an address never apply to them.
+ */
+export function presentsAsBrowser(h: BrowserHeaders & { secFetchDest?: string }): boolean {
+  const ua = h.userAgent ?? "";
+  if (!/^Mozilla\/5\.0 \(/.test(ua) || !h.secFetchDest) return false;
+  const tool = toolOf(ua);
+  if (tool && tool.family !== "headless_browser") return false;
+  return browserIncoherence(h).length === 0;
+}
+
+/**
  * Paths scanners and agents probe and normal browsing never requests. Matched on the path only;
  * the forced-browsing evidence needs several distinct families in one investigation.
  */

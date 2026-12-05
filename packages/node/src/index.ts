@@ -23,6 +23,7 @@
 import { createHash, createHmac } from "node:crypto";
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from "node:zlib";
 import { pipeline } from "node:stream/promises";
 import {
   Allowance,
@@ -54,6 +55,9 @@ import {
   resolveCollect,
   SESSION_COOKIE,
   skipMatcher,
+  protectionMatcher,
+  presentsAsBrowser,
+  addressKey,
   toolOf,
   type VerdictClaim,
   watchworthy,
@@ -277,9 +281,42 @@ const ADDRESS_HEADER =
   /^(?:x-forwarded-for|forwarded|x-real-ip|x-original-forwarded-for|x-envoy-external-address|x-nf-client-connection-ip|x-vercel-forwarded-for|x-vercel-proxied-for|fly-client-ip)$|client-?ip|connecting-ip|^cf-ip|^cf-(?:region|metro|postal|timezone)|^x-vercel-ip-|^cloudfront-viewer-|^x-appengine-(?:user-ip|city|country|region)/;
 const SCAN_LIMIT = 64 * 1024;
 
-/** Keyed hash of the visitor's address (never the address itself): groups cookieless visits. */
+/**
+ * Keyed hash of the visitor's address (never the address itself): groups cookieless visits. An IPv6
+ * address counts by its /64, which its owner can rotate through freely.
+ */
 function visitorHash(secret: string, address: string): string {
-  return createHmac("sha256", secret).update(`visitor:${address}`).digest("base64url").slice(0, 22);
+  return createHmac("sha256", secret).update(`visitor:${addressKey(address) || address}`).digest("base64url").slice(0, 22);
+}
+
+/** The headers that say whether a request presents as a person's browser (see presentsAsBrowser). */
+function browserHeaders(h: IncomingHttpHeaders) {
+  const get = (n: string) => header(h, n);
+  return { userAgent: get("user-agent") ?? "", acceptLanguage: get("accept-language"), accept: get("accept"), secFetchMode: get("sec-fetch-mode"), secFetchDest: get("sec-fetch-dest"), secChUa: get("sec-ch-ua") };
+}
+
+/** The browser script, compressed once per release (keyed by its ETag), for servers that don't compress. */
+const compressedScripts = new Map<string, { br: Buffer; gzip: Buffer }>();
+function compressedScript(etag: string, body: Buffer): { br: Buffer; gzip: Buffer } {
+  let c = compressedScripts.get(etag);
+  if (!c) {
+    c = { br: brotliCompressSync(body, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 10, [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT } }), gzip: gzipSync(body, { level: 9 }) };
+    if (compressedScripts.size >= 8) compressedScripts.clear();
+    compressedScripts.set(etag, c);
+  }
+  return c;
+}
+
+/** Reads a request body (reports are small) inside the caller's error handling: an aborted upload throws there. */
+async function readBody(req: IncomingMessage, limit = 1_048_576): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const c of req) {
+    size += (c as Buffer).length;
+    if (size > limit) throw new Error("request body over 1 MiB");
+    chunks.push(c as Buffer);
+  }
+  return Buffer.concat(chunks);
 }
 
 /** A short public fingerprint of a key's secret: safe to log and to compare with the dashboard. */
@@ -408,15 +445,18 @@ export function reguard(options: ReguardOptions = {}): ReguardMiddleware {
           ? "this key has no site id (a key from before v0.4): use the rgk.… key from your dashboard. Passing every request through."
           : `REGUARD_KEY isn't a Reguard key (expected rgk.<site>.v<n>.<secret>; got ${keyShape(key)}). Passing every request through.`,
     );
+    // Without a key nothing is read or decided, and a verdict an outer instance set (a test's own,
+    // keyed middleware around the app's) stays as it is.
     const passthrough = ((req: ReguardRequest, _res: ServerResponse, next: Next) => {
-      req.reguard = null;
-      req.reguardDecision = null;
-      req.reDetect = null;
+      req.reguard ??= null;
+      req.reguardDecision ??= null;
+      req.reDetect ??= null;
       next();
     }) as ReguardMiddleware;
     Object.defineProperty(passthrough, "site", { value: undefined });
     passthrough.scriptTag = () => "";
-    passthrough.status = () => ({ enabled: false, collector: "off", since: Date.now(), failOpen: false, queued: 0, blocking: "off" });
+    const since = Date.now(); // off since it started, not since each call
+    passthrough.status = () => ({ enabled: false, collector: "off", since, failOpen: false, queued: 0, blocking: "off" });
     passthrough.flush = async () => {};
     passthrough.close = async () => {};
     const off = async () => {
@@ -445,9 +485,10 @@ export function reguard(options: ReguardOptions = {}): ReguardMiddleware {
   const platform = detectPlatform(typeof process !== "undefined" ? process.env : undefined);
   const blockCfg = o.block;
   const allDry = !blockCfg || BLOCK_REASONS.every((r) => blockCfg.dryRun.has(r));
-  const skipped = skipMatcher(o.collect.skip);
-  const ignored = o.ignore.length ? skipMatcher(o.ignore) : undefined;
-  const required = blockCfg?.require ? skipMatcher(blockCfg.require) : undefined;
+  // Protections ignore case (routers like Express's serve /API/x as /api/x); exemptions match exactly.
+  const skipped = protectionMatcher(o.collect.skip);
+  const ignored = o.ignore.length ? protectionMatcher(o.ignore) : undefined;
+  const required = blockCfg?.require ? protectionMatcher(blockCfg.require) : undefined;
   const allowList = blockCfg?.allow.length ? skipMatcher(blockCfg.allow) : undefined;
   const denyMaps = (o.sourceMaps ?? (allDry ? "allow" : "deny")) === "deny";
   const tagSettings: TagSettings = { site, collect: o.collect, fresh: freshSeconds(blockCfg), cookieDomain: o.cookieDomain };
@@ -469,7 +510,11 @@ export function reguard(options: ReguardOptions = {}): ReguardMiddleware {
       const ip = normalizeIp(custom ?? undefined);
       a = ip ? { address: ip, internal: !isPublicIp(ip), via: "custom" } : resolveClientAddress({ peer, header: get }, "socket");
     } else {
-      const framework = req.app?.get?.("trust proxy") ? req.ip : undefined;
+      // Express's `trust proxy: true` trusts every X-Forwarded-For entry, so req.ip is whatever the
+      // client wrote: Reguard reads the chain itself then. A hop count or subnets resolve properly.
+      const trust = req.app?.get?.("trust proxy") as unknown;
+      if (trust === true) log.once("trust-proxy-true", "warn", "Express's trust proxy is true, so req.ip is whatever the client sends: Reguard reads the visitor's address itself. Set trust proxy to the number of proxies in front of you (e.g. app.set(\"trust proxy\", 1)).");
+      const framework = trust && trust !== true ? req.ip : undefined;
       a = resolveClientAddress({ peer, header: get, framework }, o.clientIp, platform);
     }
     ADDRESS.set(req, a);
@@ -563,9 +608,9 @@ export function reguard(options: ReguardOptions = {}): ReguardMiddleware {
     if (!pace || resolve(req).internal) return undefined;
     const get = (n: string) => header(req.headers, n);
     const now = Date.now();
-    // Browsers send Sec-Fetch-* on everything (Chrome, Edge, Firefox, Safari 16.4+): they are never
-    // paced by address, so people behind one office or carrier address are never slowed.
-    const browser = get("sec-fetch-dest") !== undefined;
+    // A person's browser (fetch metadata, Accept-Language, client hints that match) is never paced by
+    // address, so people behind one office or carrier address are never slowed; one added header isn't enough.
+    const browser = presentsAsBrowser(browserHeaders(req.headers));
     const tool = browser ? undefined : toolOf(get("user-agent"));
     if (!browser && !(tool && BENIGN_TOOL_FAMILIES.has(tool.family))) {
       const key = addressKey(req);
@@ -602,7 +647,8 @@ export function reguard(options: ReguardOptions = {}): ReguardMiddleware {
   const dryTimer = setInterval(() => {
     if (!dryCounts.size) return;
     const parts = [...dryCounts].map(([r, n]) => `${r} ${n}`).join(", ");
-    log.info(`dry run: would have answered ${[...dryCounts.values()].reduce((a, b) => a + b, 0)} requests in the last minute (${parts})`);
+    const n = [...dryCounts.values()].reduce((a, b) => a + b, 0);
+    log.info(`dry run: would have answered ${n} request${n === 1 ? "" : "s"} in the last minute (${parts})`);
     dryCounts.clear();
   }, 60_000);
   dryTimer.unref?.();
@@ -641,9 +687,11 @@ export function reguard(options: ReguardOptions = {}): ReguardMiddleware {
   const answer = async (req: ReguardRequest, res: ServerResponse, d: Decision): Promise<void> => {
     const respond = blockCfg!.respond as BlockOptions["respond"];
     if (respond) {
+      let threw = false;
       try {
         await respond(req, res, d);
       } catch (e) {
+        threw = true;
         log.once("respond-threw", "error", `block.respond threw (${errorText(e)}): sent the default answer instead`);
       }
       if (res.writableEnded) return;
@@ -651,7 +699,7 @@ export function reguard(options: ReguardOptions = {}): ReguardMiddleware {
         res.end();
         return;
       }
-      log.once("respond-silent", "warn", "block.respond didn't answer the request: sent the default answer");
+      if (!threw) log.once("respond-silent", "warn", "block.respond didn't answer the request: sent the default answer");
     }
     defaultBlockResponse(req, res, d);
   };
@@ -662,13 +710,11 @@ export function reguard(options: ReguardOptions = {}): ReguardMiddleware {
       const q = target.indexOf("?");
       const url = `${p.decoded}${q === -1 ? "" : target.slice(q)}`;
       const headers = headersForReguard(req, parsed!.secret, siteTag, o.collect);
-      const init: RequestInit & { duplex?: "half" } = { method: req.method, headers, redirect: "manual", signal: AbortSignal.timeout(o.timeoutMs) };
+      const init: RequestInit = { method: req.method, headers, redirect: "manual", signal: AbortSignal.timeout(o.timeoutMs) };
       if (req.method !== "GET" && req.method !== "HEAD") {
         const consumed = req.readableEnded || (req as { _body?: boolean })._body === true;
-        if (!consumed) {
-          init.body = Readable.toWeb(req) as unknown as ReadableStream<Uint8Array>;
-          init.duplex = "half";
-        } else if (req.body !== undefined) {
+        if (!consumed) init.body = new Uint8Array(await readBody(req));
+        else if (req.body !== undefined) {
           // A body parser ran first: send what it parsed.
           const b = req.body;
           init.body = Buffer.isBuffer(b) ? new Uint8Array(b) : typeof b === "string" ? b : JSON.stringify(b);
@@ -685,6 +731,17 @@ export function reguard(options: ReguardOptions = {}): ReguardMiddleware {
       });
       const cookies = r.headers.getSetCookie?.() ?? [];
       if (cookies.length) res.setHeader("set-cookie", cookies);
+      // The script, compressed for browsers that accept it (fetch hands it over decoded): once per release.
+      const etag = r.headers.get("etag");
+      const accepts = header(req.headers, "accept-encoding") ?? "";
+      if (etag && r.ok && req.method === "GET" && /javascript/.test(r.headers.get("content-type") ?? "") && /\b(br|gzip)\b/.test(accepts)) {
+        const c = compressedScript(etag, Buffer.from(await r.arrayBuffer()));
+        const encoding = /\bbr\b/.test(accepts) ? "br" : "gzip";
+        res.setHeader("content-encoding", encoding);
+        res.setHeader("vary", "Accept-Encoding");
+        res.end(c[encoding]);
+        return;
+      }
       if (r.body && req.method !== "HEAD") await pipeline(Readable.fromWeb(r.body as Parameters<typeof Readable.fromWeb>[0]), res);
       else res.end();
     } catch (e) {
@@ -1083,7 +1140,7 @@ export function createReDetect(opts: ReDetectServerOptions, wiring: Wiring = {})
   const timeoutMs = wiring.timeoutMs ?? 10_000;
   const addressFor = (req: ReguardRequest): ResolvedAddress => wiring.address?.(req) ?? addressOf(req);
   const collect = resolveCollect(opts.collect, (m) => log.once(`collect:${m}`, "warn", m));
-  const skipped = skipMatcher(collect.skip);
+  const skipped = protectionMatcher(collect.skip);
   const forward = collect.requests;
   const siteTag = siteTagOf(opts.site, secret);
   const maxQueue = opts.maxQueue ?? 5000;
@@ -1116,7 +1173,9 @@ export function createReDetect(opts: ReDetectServerOptions, wiring: Wiring = {})
     if (!pushed.size) return null;
     const sid = cookieValue(header(req.headers, "cookie"), SESSION_COOKIE);
     const a = addressFor(req);
-    const address = collect.addresses !== "off" && !verified && !a.internal ? a.address : "";
+    // A person's browser runs the page and earns its own verdict, so a claim about its address (a
+    // scanner on the same office or carrier network) never applies to it, even before that verdict.
+    const address = collect.addresses !== "off" && !verified && !a.internal && !presentsAsBrowser(browserHeaders(req.headers)) ? a.address : "";
     const now = Date.now();
     const claims: VerdictClaim[] = [];
     let vid: string | undefined;
@@ -1179,6 +1238,7 @@ export function createReDetect(opts: ReDetectServerOptions, wiring: Wiring = {})
   const flushSoon = () => {
     if (queue.length && !inflight) inflight = flush().finally(() => (inflight = undefined));
   };
+  let lastUrgent = 0;
   const timer = setInterval(flushSoon, opts.flushIntervalMs ?? 2000);
   timer.unref?.();
 
@@ -1193,21 +1253,22 @@ export function createReDetect(opts: ReDetectServerOptions, wiring: Wiring = {})
       const secure = secureRequest(req);
       const decision = wiring.decided?.(req);
       const pace = PACED.get(req);
+      // A tool at work: a client that isn't a browser, or asks for what only tools ask for.
+      const tool = watchworthy({
+        userAgent: header(h, "user-agent") ?? "",
+        acceptLanguage: header(h, "accept-language"),
+        accept: header(h, "accept"),
+        secFetchMode: header(h, "sec-fetch-mode"),
+        secChUa: header(h, "sec-ch-ua"),
+        secure,
+        path: url.split("?")[0] ?? url,
+        status: res.statusCode,
+      });
       if (!sid && !opts.includeSessionless && !decision) {
         // Requests without a session can only be grouped by the visitor's address: with addresses
         // "off" there is nothing to group them by, so they are not sent at all.
         if (opts.watchSessionless === false || collect.addresses === "off") return;
-        const watch = watchworthy({
-          userAgent: header(h, "user-agent") ?? "",
-          acceptLanguage: header(h, "accept-language"),
-          accept: header(h, "accept"),
-          secFetchMode: header(h, "sec-fetch-mode"),
-          secChUa: header(h, "sec-ch-ua"),
-          secure,
-          path: url.split("?")[0] ?? url,
-          status: res.statusCode,
-        });
-        if (!watch) return;
+        if (!tool) return;
       }
       // Without a session the collector groups requests per visitor: a keyed hash of the address
       // (none at all when the site keeps addresses to itself).
@@ -1270,8 +1331,12 @@ export function createReDetect(opts: ReDetectServerOptions, wiring: Wiring = {})
         ...(decision ? { decision: { reason: decision.reason, dryRun: decision.dryRun } } : {}),
         ...(a.internal ? { internal: true as const } : {}),
       });
-      // A decision (going faster than a person, a block): Reguard judges now, not at the next tick.
-      if (decision) flushSoon();
+      // A decision (going faster than a person, a block) or a tool's request (a session lifted into a
+      // script, a scanner): Reguard judges now, not at the next tick; at most twice a second.
+      if (decision || (tool && Date.now() - lastUrgent >= 500)) {
+        lastUrgent = Date.now();
+        flushSoon();
+      }
     } catch (e) {
       onError(e);
     }

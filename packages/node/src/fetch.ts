@@ -43,6 +43,9 @@ import {
   toolOf,
   type VerdictClaim,
   watchworthy,
+  addressKey,
+  presentsAsBrowser,
+  protectionMatcher,
 } from "@re-detect/shared";
 import {
   BLOCK_REASONS,
@@ -212,7 +215,8 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
   checkFunction(options.fetch, "fetch");
   checkFunction(options.onError, "onError");
   const log = makeLog(checkLogger(options.logger), checkBoolean(options.debug, "debug") ?? /^(?:1|true|yes)$/i.test(envValue("REGUARD_DEBUG") ?? ""));
-  const ignore = options.ignore?.length ? skipMatcher(options.ignore as string[]) : undefined;
+  // Protections ignore case (routers serve /API/x as /api/x); exemptions (block.allow) match exactly.
+  const ignore = options.ignore?.length ? protectionMatcher(options.ignore as string[]) : undefined;
   const key = (options.key ?? envValue("REGUARD_KEY"))?.trim();
   const parsed = parseSiteKey(key);
   const doFetch = options.fetch ?? ((input: string | URL | Request, init?: RequestInit) => fetch(input, init));
@@ -250,7 +254,7 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
   const allDry = !block || BLOCK_REASONS.every((r) => block.dryRun.has(r));
   const denyMaps = (options.sourceMaps ?? (allDry ? "allow" : "deny")) === "deny";
   const allowList = block?.allow.length ? skipMatcher(block.allow as string[]) : undefined;
-  const skipped = skipMatcher(collect.skip);
+  const skipped = protectionMatcher(collect.skip);
   const tagSettings: TagSettings = { site, collect, cookieDomain };
   const pace = block?.pace;
   const pages = pace ? new Allowance(pace.documents.burst, pace.documents.perSecond / 1000, 50_000) : undefined;
@@ -314,6 +318,7 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
     }
     if (!health.canSend()) queue.length = 0;
   };
+  let lastUrgent = 0;
   /** Starts a flush when one is due; resolves when the flush under way (if any) is done. */
   const flushSoon = (now = false): Promise<void> | undefined => {
     if (queue.length && !inflight && (now || Date.now() - lastFlush >= flushIntervalMs || queue.length >= 100)) inflight = flush().finally(() => (inflight = undefined));
@@ -327,7 +332,11 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
     const now = Date.now();
     const claims: VerdictClaim[] = [];
     const k = [sid ? `s:${sid}` : ""];
-    if (collect.addresses !== "off" && !verified && !a.internal && a.address) k.push(`v:${await hmac(parsed.secret, `visitor:${a.address}`, 22)}`);
+    const get = (n: string) => request.headers.get(n) ?? undefined;
+    const browser = presentsAsBrowser({ userAgent: get("user-agent") ?? "", acceptLanguage: get("accept-language"), accept: get("accept"), secFetchMode: get("sec-fetch-mode"), secFetchDest: get("sec-fetch-dest"), secChUa: get("sec-ch-ua") });
+    // A person's browser runs the page and earns its own verdict: a claim about its address (a scanner on
+    // the same office or carrier network) never applies to it, even before that verdict.
+    if (collect.addresses !== "off" && !verified && !a.internal && !browser && a.address) k.push(`v:${await hmac(parsed.secret, `visitor:${addressKey(a.address) || a.address}`, 22)}`);
     let vid: string | undefined;
     for (const x of k) {
       const e = x ? pushed.get(x) : undefined;
@@ -358,14 +367,13 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
     if (sid && /^[\w-]{1,64}$/.test(sid)) headers.set("cookie", `${SESSION_COOKIE}=${sid}`);
     headers.set("x-reguard-site", `${site}.${await hmac(parsed.secret, `prefix:${site}`, 16)}`);
     const a = addressFor(request);
-    const value = collect.addresses === "off" || !a.address ? "-" : await hmac(parsed.secret, `visitor:${a.address}`, 22);
+    const value = collect.addresses === "off" || !a.address ? "-" : await hmac(parsed.secret, `visitor:${addressKey(a.address) || a.address}`, 22);
     headers.set("x-reguard-visitor", `${value}.${await hmac(parsed.secret, `visitor-header:${value}`, 16)}`);
     try {
-      const init: RequestInit & { duplex?: "half" } = { method: request.method, headers, redirect: "manual", signal: AbortSignal.timeout(timeoutMs) };
-      if (request.method !== "GET" && request.method !== "HEAD" && request.body) {
-        init.body = request.body;
-        init.duplex = "half";
-      }
+      const init: RequestInit = { method: request.method, headers, redirect: "manual", signal: AbortSignal.timeout(timeoutMs) };
+      // Reports are small: read whole, here, so a visitor who leaves mid-upload fails this request
+      // and nothing else (streamed, the abort surfaced in the runtime as an uncaught error).
+      if (request.method !== "GET" && request.method !== "HEAD" && request.body) init.body = await request.arrayBuffer();
       const r = await doFetch(`${collector}${p.decoded}${url.search}`, init);
       const out = new Headers();
       r.headers.forEach((v, k) => {
@@ -436,10 +444,11 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
     if (allowed) return undefined;
     const get = (n: string) => request.headers.get(n) ?? undefined;
     // Pages from clients that don't present as a browser, per address (each instance counts on its own).
-    if (pages && get("sec-fetch-dest") === undefined && (request.method === "GET" || request.method === "HEAD") && requestKind(p.decoded) === "document" && !isSpeculativeHeaders(get)) {
+    const browser = presentsAsBrowser({ userAgent: get("user-agent") ?? "", acceptLanguage: get("accept-language"), accept: get("accept"), secFetchMode: get("sec-fetch-mode"), secFetchDest: get("sec-fetch-dest"), secChUa: get("sec-ch-ua") });
+    if (pages && !browser && (request.method === "GET" || request.method === "HEAD") && requestKind(p.decoded) === "document" && !isSpeculativeHeaders(get)) {
       const tool = toolOf(get("user-agent"));
       const a = addressFor(request);
-      if (!(tool && BENIGN_TOOL_FAMILIES.has(tool.family)) && a.address && !a.internal && !pages.take(a.address)) {
+      if (!(tool && BENIGN_TOOL_FAMILIES.has(tool.family)) && a.address && !a.internal && !pages.take(addressKey(a.address) || a.address)) {
         const answered = await act(request, decide(request, "pace", p, null, "document"));
         if (answered) return answered;
       }
@@ -473,11 +482,12 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
         // asks for what only tools ask for.
         const toolLike = () =>
           watchworthy({ userAgent: get("user-agent") ?? "", acceptLanguage: get("accept-language"), accept: get("accept"), secFetchMode: get("sec-fetch-mode"), secChUa: get("sec-ch-ua"), secure: url.protocol === "https:" ? true : undefined, path: url.pathname, status: response?.status });
+        const tool = toolLike();
         if (!decision) {
-          if (!sid && (options.watchSessionless === false || collect.addresses === "off" || !toolLike())) return;
+          if (!sid && (options.watchSessionless === false || collect.addresses === "off" || !tool)) return;
           // Without the answer (middleware), a browser's request adds little to what its page reports,
           // at one event a request; a tool's carrying a session is what only the server sees.
-          if (sid && !response && !toolLike()) return;
+          if (sid && !response && !tool) return;
         }
         const a = addressFor(request);
         const hash = (s: string) => hmac(parsed.secret, s, 16);
@@ -521,7 +531,7 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
             hasReferer: !!get("referer"),
             ...(url.protocol === "https:" ? { secure: true } : {}),
           },
-          ...(!sid && a.address && collect.addresses !== "off" ? { visitor: await hmac(parsed.secret, `visitor:${a.address}`, 22) } : {}),
+          ...(!sid && a.address && collect.addresses !== "off" ? { visitor: await hmac(parsed.secret, `visitor:${addressKey(a.address) || a.address}`, 22) } : {}),
           ...(exchange ? { exchange } : {}),
           ...(decision?.pace ? { pace: decision.pace } : {}),
           ...(decision ? { decision: { reason: decision.reason, dryRun: decision.dryRun } } : {}),
@@ -529,7 +539,10 @@ export function reguardFetch(options: ReguardFetchOptions = {}): ReguardFetch {
         });
         if (queue.length > 5_000) queue.splice(0, queue.length - 5_000);
         ensureTimer();
-        await flushSoon(!!decision);
+        // A decision, or a tool at work (a lifted session, a scanner): sent now, at most twice a second.
+        const urgent = !!decision || (tool && Date.now() - lastUrgent >= 500);
+        if (urgent) lastUrgent = Date.now();
+        await flushSoon(urgent);
       } catch (e) {
         onError(e);
       }

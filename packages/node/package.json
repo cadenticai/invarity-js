@@ -1,6 +1,6 @@
 {
   "name": "reguard",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "Reguard for your server: catch AI agents and tools reverse engineering your web app. app.use(reguard()) serves /_s/*, adds the script tag, verifies verdicts, blocks (or dry-runs) flagged visitors and sends request summaries (hashes and shapes only). Next.js helpers in reguard/next, fetch runtimes in reguard/fetch, Fastify in reguard/fastify, test helpers in reguard/testing.",
   "keywords": [
     "reguard",
@@ -113,7 +113,8 @@
     "url": "https://github.com/cadenticai/reguard-js/issues"
   },
   "devDependencies": {
-    "@re-detect/shared": "0.1.0"
+    "@re-detect/shared": "0.1.0",
+    "fastify": "5.12.8"
   },
   "publishConfig": {
     "access": "public"

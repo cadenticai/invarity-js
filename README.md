@@ -73,17 +73,17 @@ tool versions in `package-lock.json`. The build is byte-for-byte reproducible, s
 that the file your visitors load is this code. From a clone of this repository:
 
 ```bash
-git checkout v0.10.0            # the latest release (browser script 0.9.3)
+git checkout v0.10.1            # the latest release (browser script 0.9.4)
 npm ci
 npm run build -w packages/sdk
-npm run verify:served -- 0.9.3  # fetches the served file and compares SHA-256
+npm run verify:served -- 0.9.4  # fetches the served file and compares SHA-256
 ```
 
 Or by hand:
 
 ```bash
 shasum -a 256 packages/sdk/dist/re-detect.js
-curl -s https://api.reguard.site/_s/sdk/0.9.3.js | shasum -a 256
+curl -s https://api.reguard.site/_s/sdk/0.9.4.js | shasum -a 256
 ```
 
 The two hashes are the same. `/_s/sdk.js`, on api.reguard.site or on your own domain through

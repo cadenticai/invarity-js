@@ -111,6 +111,9 @@ export function reguardScriptProps(options: { key?: string; collect?: Omit<Colle
   }
   // Mistakes throw while developing; in production a render never fails over them (one warning, defaults).
   const production = envValue("NODE_ENV") === "production";
+  // `requests` is about your server's summaries, which the script tag doesn't send: it belongs to reguardMiddleware.
+  if (!production && options.collect && (options.collect as Record<string, unknown>).requests !== undefined)
+    throw new ReguardConfigError("collect.requests", "unknown_option", "isn't an option of reguardScriptProps (the script sends no request summaries): pass it to reguardMiddleware");
   const collect = production ? resolveCollect(options.collect, (m) => console.warn(`[reguard] ${m}`)) : checkCollect(options.collect);
   const cookieDomain = production ? (typeof options.cookieDomain === "string" ? options.cookieDomain.replace(/^\./, "").toLowerCase() : undefined) : checkCookieDomain(options.cookieDomain);
   return {

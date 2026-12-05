@@ -32,15 +32,26 @@ const show = (v: unknown) => (typeof v === "function" ? "a function" : JSON.stri
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const camel = (s: string) => s.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
 
-/** Refuses keys that aren't options, with a hint for renamed ones and Python-style spellings. */
-function checkKeys(obj: Record<string, unknown>, allowed: readonly string[], prefix: string, moved: Record<string, string> = {}): void {
+/**
+ * Refuses keys that aren't options, with a hint for renamed ones and Python-style spellings, and for
+ * an option that belongs one level down (`nested`: `minStage` at the top is `block.minStage`).
+ */
+function checkKeys(
+  obj: Record<string, unknown>,
+  allowed: readonly string[],
+  prefix: string,
+  moved: Record<string, string> = {},
+  nested?: { under: string; keys: readonly string[] },
+): void {
+  const like = (k: string) => (a: string) => a === camel(k).replace(/Seconds$|Secs$/, "Ms") || a === camel(k) || a.toLowerCase() === k.toLowerCase();
   for (const k of Object.keys(obj)) {
     if (obj[k] === undefined || allowed.includes(k)) continue;
     const path = prefix ? `${prefix}.${k}` : k;
     if (moved[k]) fail(path, "removed_option", `was removed: ${moved[k]}`);
-    const c = camel(k).replace(/Seconds$|Secs$/, "Ms");
-    const hint = allowed.find((a) => a === c || a === camel(k) || a.toLowerCase() === k.toLowerCase());
-    fail(path, "unknown_option", `isn't an option${hint ? ` (did you mean ${prefix ? `${prefix}.` : ""}${hint}?)` : ""}`);
+    const here = allowed.find(like(k));
+    const below = here ? undefined : nested?.keys.find(like(k));
+    const hint = here ? `${prefix ? `${prefix}.` : ""}${here}` : below ? `${nested!.under}.${below}` : undefined;
+    fail(path, "unknown_option", `isn't an option${hint ? ` (did you mean ${hint}?)` : ""}`);
   }
 }
 
@@ -314,7 +325,7 @@ export function checkOptions<Req>(options: unknown): CheckedOptions<Req> {
   if (options === undefined || options === null) options = {};
   if (!isObject(options)) fail("options", "invalid_type", `must be an object (got ${show(options)})`);
   const o = options as Record<string, unknown>;
-  checkKeys(o, NODE_OPTION_KEYS, "", MOVED_OPTIONS);
+  checkKeys(o, NODE_OPTION_KEYS, "", MOVED_OPTIONS, { under: "block", keys: BLOCK_KEYS });
   if (typeof o.ignore === "function") fail("ignore", "invalid_type", "is now a list of paths; use ignoreIf for a function");
   return {
     key: checkString(o.key, "key"),

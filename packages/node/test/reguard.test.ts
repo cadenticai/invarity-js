@@ -449,7 +449,9 @@ describe("collect: what Reguard receives", () => {
     const summaries = async (): Promise<Batch[]> => {
       await new Promise((r) => setTimeout(r, 20)); // summaries are queued on "finish"
       await mw.flush();
-      return seen.filter((s) => s.url === "/_s/v1/server").map((s) => JSON.parse(s.body) as Batch);
+      // A tool's request goes out at once, so events can span batches: read them as one.
+      const batches = seen.filter((s) => s.url === "/_s/v1/server").map((s) => JSON.parse(s.body) as Batch);
+      return batches.length ? [{ ...batches[0]!, events: batches.flatMap((b) => b.events) }] : [];
     };
     return { base, summaries };
   }
@@ -610,7 +612,8 @@ describe("pace: faster than a person", () => {
     res.end("<html><head></head><body>page</body></html>");
   };
   const tool = { "x-forwarded-for": "198.51.100.77" };
-  const browser = { ...tool, "sec-fetch-dest": "document", "sec-fetch-mode": "navigate", accept: "text/html" };
+  // A person's browser: its user agent, Accept-Language and fetch metadata (one added header isn't enough).
+  const browser = { ...tool, "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36", "accept-language": "en-US,en;q=0.9", "sec-fetch-dest": "document", "sec-fetch-mode": "navigate", accept: "text/html" };
   const until = async (ok: () => boolean) => {
     for (let i = 0; i < 40 && !ok(); i++) await new Promise((r) => setTimeout(r, 25));
   };

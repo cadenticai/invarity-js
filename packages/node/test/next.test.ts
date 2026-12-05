@@ -268,7 +268,9 @@ describe("reguardMiddleware: pace and source maps", () => {
     const paced = (await mw(req("/c")))!;
     expect(paced.status).toBe(429);
     expect(paced.headers.get("retry-after")).toBe("2");
-    expect(await mw(req("/d", { "sec-fetch-dest": "document" }))).toBeUndefined();
+    const person = { "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36", "accept-language": "en-US,en;q=0.9", "sec-fetch-dest": "document", "sec-fetch-mode": "navigate" };
+    expect(await mw(req("/d", person))).toBeUndefined();
+    expect((await mw(req("/d2", { "sec-fetch-dest": "document" })))?.status).toBe(429); // one added header doesn't make a browser
     expect(await mw(req("/e", { "x-forwarded-for": "198.51.100.1" }))).toBeUndefined(); // another address
   });
   it("denies source maps with block, serves them without", async () => {

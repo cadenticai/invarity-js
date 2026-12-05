@@ -252,6 +252,21 @@ const compile = (list: readonly string[]) => list.map(parseCidr).filter((c): c i
 let compiled: { nonPublic: readonly Cidr[]; cloudflare: readonly Cidr[]; cloudfront: readonly Cidr[] } | undefined;
 const tables = () => (compiled ??= { nonPublic: compile(NON_PUBLIC_RANGES), cloudflare: compile(CLOUDFLARE_RANGES), cloudfront: compile(CLOUDFRONT_RANGES) });
 
+/**
+ * What pace, claims and visitor hashes key an address by: an IPv6 address by its /64 (one host or
+ * home network's whole block, which its owner can rotate through freely), an IPv4 one as it is.
+ * "" for anything that isn't an address.
+ */
+export function addressKey(address: string | undefined): string {
+  const ip = normalizeIp(address);
+  if (!ip) return "";
+  if (!ip.includes(":")) return ip;
+  const b = parseIp(ip)!;
+  const prefix = new Uint8Array(16);
+  prefix.set(b.subarray(0, 8));
+  return `${formatIp(prefix)}/64`;
+}
+
 /** Whether an address (any text form) belongs to one of the ranges. */
 export function ipInRanges(address: string, ranges: readonly string[] | readonly Cidr[]): boolean {
   const b = parseIp(address);
@@ -333,11 +348,13 @@ export function resolveClientAddress(req: AddressRequest, mode: ClientIpMode = "
   }
   if (typeof mode === "object" && "hops" in mode) {
     // Each of your `hops` proxies appends one entry, so the visitor is the hops-th from the right,
-    // counted in X-Forwarded-For alone: the same with or without a connecting peer. A request that
-    // came around some of them carries fewer entries; the leftmost is then the nearest to the visitor.
+    // counted in X-Forwarded-For alone: the same with or without a connecting peer.
+    // Fewer entries than proxies: the request came around some of them, so no entry is known to be a
+    // proxy's. It's read as the default chain is (your own hops skipped, the connecting address when
+    // it's public), never by taking an entry the client may have written.
     const xff = forwardedOf(req);
-    if (!xff.length) return result(peer, "socket");
-    return result(xff[Math.max(0, xff.length - mode.hops)]!, "hops");
+    if (xff.length < mode.hops) return walk(req, [], "hops", false);
+    return result(xff[xff.length - mode.hops]!, "hops");
   }
   if (typeof mode === "object" && "proxies" in mode) return walk(req, compile(mode.proxies), "proxies", false);
 

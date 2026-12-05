@@ -156,6 +156,13 @@ async function start(opts: ReDetectOptions): Promise<void> {
   const cross = isCrossOrigin(prefix, location.origin);
   const rec = new Recorder();
   safe(initPristineRealm);
+  // A tab whose cookie was cleared keeps its visit: its last session goes back on at once, so the
+  // page's own requests carry it while the script starts (the start below replaces it).
+  safe(() => useCookieDomain(opts.cookieDomain));
+  safe(() => {
+    const tab = sessionStorage.getItem(TAB_KEY);
+    if (tab && /^[a-f0-9]{24}$/.test(tab) && !cookieValue(document.cookie, "_s")) setCookie("_s", tab, 1800);
+  });
 
   // Probes that must observe from the very start (and that need no server config).
   safe(() => armRuntimePreviewTraps(rec));
@@ -194,32 +201,47 @@ async function start(opts: ReDetectOptions): Promise<void> {
     const tab = sessionStorage.getItem(TAB_KEY);
     if (tab && /^[a-f0-9]{24}$/.test(tab)) initReq.tab = tab;
   });
-  let session: InitResponse;
-  try {
-    const res = await nativeFetch(`${prefix}/v1/init`, jsonPost(initReq, cross));
-    // 429: the site's plan is over its monthly limit (pause this browser for an hour).
-    if (res.status === 429) safe(() => pause(opts.site, OVER_LIMIT_PAUSE_MS));
-    // 204: sampled out; 403: site switched off or unknown. Either way: nothing further, no cookie.
-    if (!res.ok || res.status === 204) return;
-    session = (await res.json()) as InitResponse;
-    if (!session?.sid) return;
-  } catch {
-    rec.set("sdk.init_failed", true);
-    return;
-  }
-  const config = { ...DEFAULT_CONFIG, ...session.config };
-  safe(() => useCookieDomain(opts.cookieDomain));
-  // First-party session cookie: lets the collector attribute this tab's requests (documents, APIs,
-  // assets) to the session and link reloads into one investigation. Security purpose only.
-  safe(() => setCookie("_s", session.sid, 1800));
-  safe(() => sessionStorage.setItem(TAB_KEY, session.sid));
-  // A verdict from the start (no claims yet), so the site's server can tell a live page from a
-  // client that never ran one before the first report (collector 0.8+).
+  /** Starts a session (null: refused, sampled out or unreachable; nothing further then). */
+  const startSession = async (): Promise<InitResponse | null> => {
+    try {
+      const res = await nativeFetch(`${prefix}/v1/init`, jsonPost(initReq, cross));
+      // 429: the site's plan is over its monthly limit (pause this browser for an hour).
+      if (res.status === 429) safe(() => pause(opts.site, OVER_LIMIT_PAUSE_MS));
+      // 204: sampled out; 403: site switched off or unknown. Either way: nothing further, no cookie.
+      if (!res.ok || res.status === 204) return null;
+      const s = (await res.json()) as InitResponse;
+      return s?.sid ? s : null;
+    } catch {
+      rec.set("sdk.init_failed", true);
+      return null;
+    }
+  };
   let verdictAt = -Infinity;
-  if (session.verdict) {
-    safe(() => setCookie("_sv", session.verdict!, 600));
-    verdictAt = performance.now();
-  }
+  let lastOutcome: Verdict["outcome"] = "insufficient_evidence";
+  /**
+   * Takes a session on: its first-party cookie (it lets the collector attribute this tab's requests
+   * and link reloads into one investigation; security purpose only), the tab's memory of it, and the
+   * verdict it starts with, so the site's server can tell a live page from a client that never ran
+   * one before the first report. The page hears that first verdict too, so it can wait for it.
+   */
+  const adopt = (s: InitResponse) => {
+    safe(() => setCookie("_s", s.sid, 1800));
+    safe(() => sessionStorage.setItem(TAB_KEY, s.sid));
+    if (s.verdict) {
+      safe(() => setCookie("_sv", s.verdict!, 600));
+      verdictAt = performance.now();
+      const first = verdictOf(s.sid, s.verdict);
+      if (first) {
+        lastOutcome = first.outcome;
+        safe(() => opts.onVerdict?.(first));
+      }
+    }
+  };
+  const started = await startSession();
+  if (!started) return;
+  let session: InitResponse = started;
+  const config = { ...DEFAULT_CONFIG, ...session.config };
+  adopt(session);
 
   safe(() => startCaptureProbes(rec, config.tarpitNodes));
   // JIT-ratio monitor: verified dead on current V8 (precise coverage no longer slows optimized
@@ -235,7 +257,7 @@ async function start(opts: ReDetectOptions): Promise<void> {
   let trapStarted = false;
   let stopped = false;
   let lastSentAt = -Infinity;
-  let lastOutcome: Verdict["outcome"] = "insufficient_evidence";
+  let restarted = false;
   rec.setLazy("sdk.hidden", () => document.hidden);
   // Quiet mode (the collector sends `news` and the debugger trap is off): report only when something
   // a rule reads turns up, or when the site's server needs a live page (`fresh`). A clean page costs
@@ -272,10 +294,17 @@ async function start(opts: ReDetectOptions): Promise<void> {
     }
     try {
       const res = await nativeFetch(`${prefix}/v1/beacon`, jsonPost(body, cross));
-      // The collector no longer knows this session (or this origin): nothing more it would accept.
+      // The collector no longer knows this session (it restarted) or this origin: start a new
+      // session once and report on it; a refused start (site off, origin not allowed) stops for good.
       if (res.status === 403) {
-        stopped = true;
-        return;
+        const fresh = restarted ? null : ((restarted = true), await startSession());
+        if (!fresh) {
+          stopped = true;
+          return;
+        }
+        session = fresh;
+        adopt(fresh);
+        return send(final);
       }
       const verdict = (await res.json()) as Verdict;
       // The signed verdict, for the site's own server to read (packages/node). First-party, short-lived.
@@ -311,7 +340,7 @@ async function start(opts: ReDetectOptions): Promise<void> {
     // most one report every 2 s however much happens: never more than the old heartbeat.
     const NEWS_GAP_MS = 2000;
     rec.watch(config.news!);
-    rec.onNews = () => flushIn(Math.max(60, lastSentAt + NEWS_GAP_MS - performance.now()));
+    rec.onNews = () => flushIn(Math.max(lastSentAt === -Infinity ? 0 : 60, lastSentAt + NEWS_GAP_MS - performance.now()));
     // The page is using the site's API: keep its verdict fresh for the site's server. Sent at once
     // from inside the page's own call (no timer, which a background tab would throttle), one refresh
     // at a time: every `fresh` seconds on sites that require a live page, else once the verdict is
@@ -323,7 +352,8 @@ async function start(opts: ReDetectOptions): Promise<void> {
       refreshing = true;
       void send().finally(() => (refreshing = false));
     };
-    if (rec.news || freshMs) flushIn(300);
+    if (rec.news) flushIn(0);
+    else if (freshMs) flushIn(300);
     // The last report only if something a rule reads is still unsent.
     addEventListener("pagehide", () => {
       if (rec.news) void send(true);
@@ -346,6 +376,17 @@ async function start(opts: ReDetectOptions): Promise<void> {
 }
 
 const TEXT = "text/plain;charset=UTF-8";
+
+/** A start verdict's outcome and claims, read from its token (unverified: for the page's own use). */
+function verdictOf(sid: string, token: string): Verdict | null {
+  try {
+    const body = token.split(".")[1] ?? "";
+    const json = JSON.parse(atob(body.replace(/-/g, "+").replace(/_/g, "/"))) as { outcome?: Verdict["outcome"]; claims?: Verdict["claims"] };
+    return json.outcome ? { sid, outcome: json.outcome, claims: json.claims ?? [], token } : null;
+  } catch {
+    return null;
+  }
+}
 const TAB_KEY = "_s_tab";
 
 /**

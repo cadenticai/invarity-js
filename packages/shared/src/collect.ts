@@ -99,8 +99,9 @@ export function resolveCollect(input: unknown, warn: (message: string) => void =
 /**
  * A matcher for skip patterns: `*` matches any characters (slashes included), and a pattern ending in
  * "/*" also matches the path without it ("/account/*" covers "/account"). Query and fragment are ignored.
+ * Exemptions (block.allow) match exactly; protections use protectionMatcher.
  */
-export function skipMatcher(patterns: readonly string[]): (path: string) => boolean {
+export function skipMatcher(patterns: readonly string[], ignoreCase = false): (path: string) => boolean {
   if (!patterns.length) return () => false;
   const res = patterns.map((p) => {
     const tail = p.endsWith("/*");
@@ -108,12 +109,20 @@ export function skipMatcher(patterns: readonly string[]): (path: string) => bool
       .split("*")
       .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
       .join(".*");
-    return new RegExp(`^${body}${tail ? "(?:/.*)?" : ""}$`);
+    return new RegExp(`^${body}${tail ? "(?:/.*)?" : ""}$`, ignoreCase ? "i" : "");
   });
   return (path) => {
     const p = path.split(/[?#]/)[0] ?? path;
     return res.some((re) => re.test(p));
   };
+}
+
+/**
+ * A matcher for protections (require, collect.skip, ignore): as skipMatcher, ignoring case, since
+ * routers that match paths case-insensitively (Express's default) serve /API/x as /api/x.
+ */
+export function protectionMatcher(patterns: readonly string[]): (path: string) => boolean {
+  return skipMatcher(patterns, true);
 }
 
 /** The script tag's data-* attributes for the settings that differ from the defaults. */
