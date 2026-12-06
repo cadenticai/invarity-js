@@ -2,6 +2,9 @@
 import { describe, expect, it } from "vitest";
 import { isPublicHost, trapAllowed } from "../src/probes/trap.js";
 
+// Node 20 has no navigator (browsers always do); the gate reads it for defaults.
+if (typeof navigator === "undefined") Object.defineProperty(globalThis, "navigator", { value: { userAgent: "" }, configurable: true });
+
 const CHROME = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
 const FIREFOX = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:142.0) Gecko/20100101 Firefox/142.0";
 const SAFARI = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Safari/605.1.15";
