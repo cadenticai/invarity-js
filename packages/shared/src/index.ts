@@ -64,18 +64,25 @@ export interface InitResponse {
 }
 
 export interface SdkConfig {
+  /**
+   * The debugger trap (SDK 0.9.5+: served under /node_modules/, which Chrome DevTools ignore-lists, so
+   * DevTools doesn't stop there while tools that turn the Debugger on without ignore lists do).
+   * "worker" is read as "main".
+   */
   debuggerTrap: "main" | "worker" | "off";
   /** Period of the debugger trap; shorter catches briefer debugger attachments. */
   trapIntervalMs: number;
+  /** Where the trap runs: "public" (default) skips localhost, private addresses and .local/.test hosts; "all" (lab) runs anywhere. */
+  trapScope?: "public" | "all";
   /** Hidden display:none nodes that make DOM snapshots expensive (E tarpit). 0 disables. */
   tarpitNodes: number;
   beaconIntervalMs: number;
   /** Opt-in experimental probes (research), e.g. "ax_mutation", "jit_ratio". */
   experiments: string[];
   /**
-   * Quiet mode (SDK 0.7+): the browser signal and event ids some rule reads. With the debugger trap
-   * off, the SDK reports only when one of these turns up (plus refreshes a site's server asks for)
-   * instead of every `beaconIntervalMs`. Absent: the SDK keeps the periodic heartbeat.
+   * Quiet mode (SDK 0.7+): the browser signal and event ids some rule reads. The SDK reports only when
+   * one of these turns up (plus refreshes a site's server asks for) instead of every
+   * `beaconIntervalMs`; from SDK 0.9.5 also with the debugger trap on. Absent: the periodic heartbeat.
    */
   news?: string[];
 }

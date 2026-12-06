@@ -20,19 +20,26 @@ if (built !== version) {
   console.error(`packages/sdk/dist was built from ${built}. Run: npm run build -w packages/sdk`);
   process.exit(2);
 }
-const local = readFileSync("packages/sdk/dist/re-detect.js");
-const url = `https://api.reguard.site/_s/sdk/${version}.js`;
-const res = await fetch(url);
-if (!res.ok) {
-  console.error(`${url} answered ${res.status}`);
-  process.exit(2);
-}
-const served = Buffer.from(await res.arrayBuffer());
 const sha = (b) => createHash("sha256").update(b).digest("hex");
-console.log(`local   ${sha(local)}  packages/sdk/dist/re-detect.js`);
-console.log(`served  ${sha(served)}  ${url}`);
-if (!local.equals(served)) {
+// The script, and from 0.9.5 its debugger trap (one statement, served under /node_modules/).
+const files = [["packages/sdk/dist/re-detect.js", `https://api.reguard.site/_s/sdk/${version}.js`]];
+const [maj, min, pat] = version.split(".").map(Number);
+if (maj > 0 || min > 9 || (min === 9 && pat >= 5)) files.push(["packages/sdk/dist/trap.js", `https://api.reguard.site/_s/node_modules/reguard/${version}.js`]);
+let differ = false;
+for (const [path, url] of files) {
+  const local = readFileSync(path);
+  const res = await fetch(url);
+  if (!res.ok) {
+    console.error(`${url} answered ${res.status}`);
+    process.exit(2);
+  }
+  const served = Buffer.from(await res.arrayBuffer());
+  console.log(`local   ${sha(local)}  ${path}`);
+  console.log(`served  ${sha(served)}  ${url}`);
+  if (!local.equals(served)) differ = true;
+}
+if (differ) {
   console.error("They differ.");
   process.exit(1);
 }
-console.log("Identical: the served script is this code.");
+console.log(files.length > 1 ? "Identical: the served script and its trap are this code." : "Identical: the served script is this code.");

@@ -105,54 +105,7 @@ export function armRuntimePreviewTraps(rec: Recorder): void {
   every(60_000, arm);
 }
 
-// ---------------------------------------------------------------------------------------------
-// A3 Debugger trap. With the Debugger domain enabled and breakpoints active, `debugger;` pauses
-// until the client resumes. REA's passive tools never resume, so the synchronous gap spans the
-// whole observation window. Normal pages see microseconds; tab throttling cannot stretch a
-// synchronous statement.
-// ---------------------------------------------------------------------------------------------
-
-export function startDebuggerTrap(rec: Recorder, mode: "main" | "worker" | "off", intervalMs = 200): void {
-  if (mode === "off") return;
-  let samples = 0;
-  rec.setLazy("a3.samples", () => samples);
-  rec.set("a3.interval_ms", intervalMs);
-  if (mode === "main") {
-    const trap = () => {
-      const t0 = performance.now();
-      // biome-ignore lint/suspicious/noDebugger: load-bearing probe
-      debugger;
-      const gap = performance.now() - t0;
-      samples++;
-      recordGap(rec, gap, "main");
-    };
-    // Hidden or occluded pages get main-thread timers throttled to ~1 Hz, which would miss short
-    // attach windows. Messages from a worker are not throttled that way, so a worker ticks the trap.
-    const ticker = startWorker(rec, `setInterval(() => postMessage(0), ${Math.max(20, intervalMs)});`, () => safe(trap));
-    rec.set("a3.driver", ticker ? "worker" : "timer");
-    if (!ticker) every(intervalMs, trap);
-  }
-  if (mode === "worker") startWorker(rec, WORKER_TRAP_SRC, (msg) => {
-    if (typeof msg.gap === "number") recordGap(rec, msg.gap, "worker");
-  });
-}
-
-function recordGap(rec: Recorder, gap: number, where: string): void {
-  rec.max(`a3.${where}.maxGapMs`, Math.round(gap));
-  if (gap >= 20) rec.event("a3.gap", { where, ms: Math.round(gap) });
-  if (gap >= 50) rec.inc(`a3.${where}.gaps50`);
-}
-
-const WORKER_TRAP_SRC = `
-const tick = () => {
-  const t0 = performance.now();
-  debugger;
-  const gap = performance.now() - t0;
-  if (gap >= 20) postMessage({ gap });
-  setTimeout(tick, 200);
-};
-setTimeout(tick, 200);
-`;
+// A3 (the debugger trap) lives in probes/trap.ts.
 
 function startWorker(
   rec: Recorder,

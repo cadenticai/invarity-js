@@ -35,6 +35,10 @@ export interface ReDetectOptions {
   fresh?: number;
   /** A parent domain for Reguard's cookies (e.g. "example.com"), so sibling hosts (api.example.com) see the verdict. */
   cookieDomain?: string;
+  /** "off": skip the checks for attached inspection tools (teams that attach an IDE debugger to production pages). Default on. */
+  inspection?: "on" | "off";
+  /** The CSP nonce of Reguard's script tag, passed on to the small scripts it loads. */
+  nonce?: string;
 }
 
 export interface ReDetectCollect {

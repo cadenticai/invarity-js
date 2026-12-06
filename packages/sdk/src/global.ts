@@ -12,6 +12,7 @@ import { prefixFromScript } from "./prefix.js";
 // What Reguard may receive: data-pages="masked|hashed|off", data-addresses="hashed|off",
 // data-behavior="off", data-skip="/account/*,/billing/*" (the same as `collect` in init()).
 // A notice to automated agents: data-notice="all|flagged", data-notice-text="…" (see notice.ts).
+// data-inspection="off": no checks for attached inspection tools (teams that debug production with an IDE).
 // Without data-site nothing starts; call window.ReDetect.init({ site }) yourself instead.
 // Verdict changes are dispatched as a "re-detect:verdict" event on window.
 const w = window as unknown as { ReDetect?: { version: string; init: typeof init } };
@@ -45,6 +46,8 @@ if (site) {
       persistentId: d.persistentId === "true",
       fresh: Number(d.fresh) || undefined,
       cookieDomain: d.cookieDomain || undefined,
+      inspection: d.inspection === "off" ? "off" : undefined,
+      nonce: script?.nonce || undefined,
       onVerdict: (v) => window.dispatchEvent(new CustomEvent("re-detect:verdict", { detail: v })),
       // Attribute strings as written; init() checks them and warns once about anything it can't use.
       collect: { pages: d.pages, addresses: d.addresses, behavior: d.behavior, skip: d.skip } as unknown as ReDetectCollect,

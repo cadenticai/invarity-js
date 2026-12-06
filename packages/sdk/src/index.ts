@@ -14,12 +14,8 @@ import {
 import { startBehaviorTelemetry, startCaptureProbes } from "./probes/activity.js";
 import { collectStackTells, startEmulationWatch } from "./probes/environment.js";
 import { startFrameworkProbes } from "./probes/framework.js";
-import {
-  armRuntimePreviewTraps,
-  startDebuggerTrap,
-  startJitRatioMonitor,
-  startWorkerLatencyProbe,
-} from "./probes/inspector.js";
+import { armRuntimePreviewTraps, startJitRatioMonitor, startWorkerLatencyProbe } from "./probes/inspector.js";
+import { startTrap, trapAllowed } from "./probes/trap.js";
 import { startAxMutationProbe } from "./probes/experimental.js";
 import { isCrossOrigin } from "./prefix.js";
 import { Recorder } from "./recorder.js";
@@ -65,6 +61,13 @@ export interface ReDetectOptions {
    * this host. Set by reguard as `data-cookie-domain`.
    */
   cookieDomain?: string;
+  /**
+   * "off": skip Reguard's checks for attached inspection tools on this site, for teams that attach an
+   * IDE debugger to production pages. Set by `data-inspection="off"`. Default on.
+   */
+  inspection?: "on" | "off";
+  /** The CSP nonce of Reguard's own script tag, passed on to the small scripts it loads. */
+  nonce?: string;
 }
 
 export interface ReDetectCollect {
@@ -89,7 +92,8 @@ const nativeFetch = window.fetch.bind(window);
 
 const DEFAULT_CONFIG: SdkConfig = {
   debuggerTrap: "main",
-  trapIntervalMs: 200,
+  trapIntervalMs: 500,
+  trapScope: "public",
   tarpitNodes: 0,
   beaconIntervalMs: 2000,
   experiments: [],
@@ -251,19 +255,23 @@ async function start(opts: ReDetectOptions): Promise<void> {
   idle(() => startWorkerLatencyProbe(rec));
   // Once per tab: tools that read source maps (REA's fetcher, DevTools) find it on the tab's first
   // page, and later pages still name the script's own (static) map. Saves a request on every page after.
-  if (firstCanaryInTab()) safe(() => loadCanary(cross ? prefix : session.prefix || prefix, session.canary));
+  const base = cross ? prefix : session.prefix || prefix;
+  if (firstCanaryInTab()) safe(() => loadCanary(base, session.canary, opts.nonce));
+  // The debugger trap, from its own script under /node_modules/ (see probes/trap.ts): armed once the
+  // session exists, reporting through the same quiet news as everything else.
+  if (config.debuggerTrap !== "off" && opts.inspection !== "off" && trapAllowed(config.trapScope)) {
+    safe(() => startTrap(rec, `${base}/node_modules/reguard/${version}.js`, config.trapIntervalMs, opts.nonce));
+  }
 
   let seq = 0;
-  let trapStarted = false;
   let stopped = false;
   let lastSentAt = -Infinity;
   let restarted = false;
   rec.setLazy("sdk.hidden", () => document.hidden);
-  // Quiet mode (the collector sends `news` and the debugger trap is off): report only when something
-  // a rule reads turns up, or when the site's server needs a live page (`fresh`). A clean page costs
-  // its start and nothing more. With the trap on, the heartbeat stays: the collector treats a visible
-  // session that falls silent without a pagehide as frozen, e.g. paused in a debugger nobody resumes.
-  const quiet = Array.isArray(config.news) && config.debuggerTrap === "off";
+  // Quiet mode (the collector sends `news`): report only when something a rule reads turns up, or when
+  // the site's server needs a live page (`fresh`). A clean page costs its start and nothing more. The
+  // debugger trap reports its pauses the same way once they end (SDK 0.9.5; before, it kept the heartbeat).
+  const quiet = Array.isArray(config.news);
   const freshMs = opts.fresh && opts.fresh > 0 ? opts.fresh * 1000 : 0;
   const send = async (final = false) => {
     if (stopped) return;
@@ -311,12 +319,6 @@ async function start(opts: ReDetectOptions): Promise<void> {
       if (verdict.token) {
         safe(() => setCookie("_sv", verdict.token!, 600));
         verdictAt = performance.now();
-      }
-      // Arm the debugger trap only once the collector has a baseline for this session, so a
-      // pause nobody resumes always shows up as a stalled session rather than a missing one.
-      if (!trapStarted) {
-        trapStarted = true;
-        safe(() => startDebuggerTrap(rec, config.debuggerTrap, config.trapIntervalMs));
       }
       if (verdict.outcome && verdict.outcome !== lastOutcome) {
         lastOutcome = verdict.outcome;
@@ -481,9 +483,10 @@ function firstCanaryInTab(): boolean {
 
 // F1: a same-origin script whose response names a per-session source map (header + comment).
 // Only an inspector or a source-map fetcher ever requests the map.
-function loadCanary(prefix: string, canary: string): void {
+function loadCanary(prefix: string, canary: string, nonce?: string): void {
   const s = document.createElement("script");
   s.async = true;
+  if (nonce) s.nonce = nonce;
   s.referrerPolicy = "origin";
   s.src = `${prefix}/c/${encodeURIComponent(canary)}.js`;
   (document.head ?? document.documentElement).appendChild(s);
