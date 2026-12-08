@@ -1,5 +1,7 @@
 # Reguard for JavaScript
 
+> **Reguard is now Invarity.** This repository holds the JavaScript source through 0.10.1, when the npm package was still called `reguard`. Current releases are published on npm as [`invarity`](https://www.npmjs.com/package/invarity); docs at https://invarity.io/docs/.
+
 Reguard catches AI agents and tools that reverse engineer or copy your web app (REA, AI browser
 agents, crawlers, scanners, site copiers, source-map downloaders) and tells your server, so you can
 slow them down. Normal visitors see nothing.
